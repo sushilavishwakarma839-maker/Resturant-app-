@@ -1,0 +1,6 @@
+{
+  "name": "TablePulse — Restaurant Management SaaS",
+  "description": "Multi-tenant Restaurant Management SaaS platform with dynamic NFC/QR table ordering, Kitchen Display System, staff RBAC, automatic GST/POS billing, subscriptions, and PDF/Excel analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
