@@ -6,8 +6,13 @@ import { z } from 'zod';
 import type { OrderItem, Restaurant } from '../src/types/saas.js';
 import { calculateAuthoritativeBill } from './billing.js';
 import { addRestaurantListener, broadcastRestaurantEvent } from './events.js';
+import {
+  dispatchKitchenOrderAlerts,
+  getSmsGatewayInfo,
+  getVapidPublicKey,
+} from './notifications.js';
 import { extractBearerToken } from './routes-public-auth.js';
-import { hashPassword, sanitizeImageUrl, slugify, verifyAuthToken } from './security.js';
+import { buildSignedTablePath, hashPassword, sanitizeImageUrl, slugify, verifyAuthToken } from './security.js';
 import { ensureRestaurantStationConfig, syncBillForCompletedOrder } from './stations-helper.js';
 import {
   ALL_PERMISSIONS,
@@ -103,6 +108,161 @@ function requireActiveSubscription(req: TenantRequest, res: Response, next: Next
 }
 
 export function registerTenantRoutes(app: Express): void {
+  function buildEnrichedTables(state: ReturnType<typeof db.get>, rid: string) {
+    const restaurant = state.restaurants.find((r) => r.id === rid) || null;
+    const unreadAssistNotifs = state.notifications.filter(
+      (n) => n.restaurantId === rid && !n.isRead && n.type === 'assistance',
+    );
+    let provisionedAnyTag = false;
+
+    const enriched = state.restaurantTables
+      .filter((t) => t.restaurantId === rid && t.isActive)
+      .sort((a, b) => a.tableNumber.localeCompare(b.tableNumber, undefined, { numeric: true }))
+      .map((t) => {
+        const tableTags = state.nfcTags.filter((n) => n.restaurantId === rid && n.tableId === t.id);
+        let activeNfcTag = tableTags.find((n) => n.isActive) || null;
+        if (!activeNfcTag && tableTags.length === 0 && restaurant) {
+          const tagUid = `NFC-${restaurant.slug.slice(0, 4).toUpperCase()}-${t.tableNumber}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+          activeNfcTag = {
+            id: crypto.randomUUID(),
+            restaurantId: rid,
+            tableId: t.id,
+            tagUid,
+            nfcUrl: buildSignedTablePath({
+              restaurantId: rid,
+              slug: restaurant.slug,
+              tableId: t.id,
+              tableNumber: t.tableNumber,
+              tagUid,
+            }),
+            isActive: true,
+            deactivatedAt: null,
+            createdAt: new Date().toISOString(),
+          };
+          state.nfcTags.push(activeNfcTag);
+          provisionedAnyTag = true;
+        }
+        const tablePath =
+          restaurant && activeNfcTag
+            ? buildSignedTablePath({
+                restaurantId: rid,
+                slug: restaurant.slug,
+                tableId: t.id,
+                tableNumber: t.tableNumber,
+                tagUid: activeNfcTag.tagUid,
+              })
+            : '';
+        const openSessions = state.tableSessions
+          .filter(
+            (s) => s.restaurantId === rid && s.tableId === t.id && s.status !== 'closed',
+          )
+          .sort((a, b) => b.openedAt.localeCompare(a.openedAt));
+        const activeSession = openSessions[0] || null;
+        const openSessionIds = new Set(openSessions.map((s) => s.id));
+
+        const sessionOrders = state.orders
+          .filter(
+            (o) =>
+              o.restaurantId === rid &&
+              o.status !== 'cancelled' &&
+              ((openSessionIds.size > 0 && openSessionIds.has(o.sessionId)) ||
+                (o.tableId === t.id && !['completed', 'cancelled'].includes(o.status))),
+          )
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+        const activeBill =
+          (activeSession
+            ? state.bills.find(
+                (b) =>
+                  b.restaurantId === rid &&
+                  b.sessionId === activeSession.id &&
+                  b.paymentStatus !== 'refunded',
+              ) || null
+            : null) ||
+          state.bills.find(
+            (b) =>
+              b.restaurantId === rid &&
+              b.tableId === t.id &&
+              (b.paymentStatus === 'unpaid' || b.paymentStatus === 'partially_paid'),
+          ) ||
+          null;
+
+        const ordersSubtotal = sessionOrders.reduce((s, o) => s + o.subtotal, 0);
+        const pendingBillAmount =
+          activeBill && (activeBill.paymentStatus === 'unpaid' || activeBill.paymentStatus === 'partially_paid')
+            ? Math.max(0, Math.round((activeBill.grandTotal - activeBill.paidAmount) * 100) / 100)
+            : 0;
+        const runningTotal =
+          pendingBillAmount > 0
+            ? pendingBillAmount
+            : Math.round(ordersSubtotal * 100) / 100;
+
+        // Ensure table status accurately reflects live orders/bills even if status was stale
+        let effectiveStatus = t.status;
+        if (effectiveStatus === 'available') {
+          if (pendingBillAmount > 0) {
+            effectiveStatus = 'bill_pending';
+          } else if (sessionOrders.some((o) => o.status === 'new' || o.status === 'accepted')) {
+            effectiveStatus = 'order_pending';
+          } else if (sessionOrders.some((o) => o.status === 'preparing')) {
+            effectiveStatus = 'preparing';
+          } else if (sessionOrders.some((o) => o.status === 'ready' || o.status === 'served')) {
+            effectiveStatus = 'served';
+          }
+        }
+
+        const tableTag = `table ${t.tableNumber.toLowerCase()}`;
+        const numericTableTag = /^\d+$/.test(t.tableNumber.trim())
+          ? `table ${parseInt(t.tableNumber.trim(), 10)}`
+          : null;
+        const needsWaiterAssistance = unreadAssistNotifs.some((n) => {
+          const hay = `${n.title} ${n.body}`.toLowerCase();
+          return hay.includes(tableTag) || (numericTableTag ? hay.includes(numericTableTag) : false);
+        });
+
+        const timestamps: string[] = [];
+        if (activeSession?.openedAt) timestamps.push(activeSession.openedAt);
+        for (const o of sessionOrders) timestamps.push(o.updatedAt || o.createdAt);
+        if (activeBill?.updatedAt) timestamps.push(activeBill.updatedAt);
+        timestamps.sort((a, b) => b.localeCompare(a));
+
+        const activeOrders = sessionOrders.slice(0, 6).map((o) => ({
+          id: o.id,
+          orderNumber: o.orderNumber,
+          status: o.status,
+          subtotal: o.subtotal,
+          createdAt: o.createdAt,
+          specialInstructions: o.specialInstructions || '',
+          items: (o.items || []).map((it) => ({
+            id: it.id,
+            itemName: it.itemName,
+            variantName: it.variantName,
+            quantity: it.quantity,
+            lineTotal: it.lineTotal,
+          })),
+        }));
+
+        return {
+          ...t,
+          status: effectiveStatus,
+          tablePath,
+          activeNfcTag: activeNfcTag ? { ...activeNfcTag, nfcUrl: tablePath } : null,
+          activeSessionId: activeSession?.id || null,
+          runningTotal,
+          openOrdersCount: sessionOrders.length,
+          pendingBillAmount,
+          needsWaiterAssistance,
+          lastActivityAt: timestamps[0] || null,
+          activeOrders,
+        };
+      });
+
+    if (provisionedAnyTag) {
+      db.save();
+    }
+    return enriched;
+  }
+
   // Real-time SSE stream for Kitchen Display, Live Table Floor, and Notifications
   app.get('/api/tenant/events', (req: Request, res: Response) => {
     const token = typeof req.query.token === 'string' ? req.query.token : extractBearerToken(req);
@@ -112,8 +272,9 @@ export function registerTenantRoutes(app: Express): void {
       return;
     }
     res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
     res.write(`event: connected\ndata: ${JSON.stringify({ restaurantId: payload.restaurantId })}\n\n`);
 
@@ -124,7 +285,7 @@ export function registerTenantRoutes(app: Express): void {
       } catch {
         clearInterval(heartbeat);
       }
-    }, 25_000);
+    }, 20_000);
 
     req.on('close', () => {
       clearInterval(heartbeat);
@@ -202,6 +363,7 @@ export function registerTenantRoutes(app: Express): void {
     const taxSettings = state.taxSettings.find((t) => t.restaurantId === rid) || null;
     const subscription = db.evaluateSubscription(rid);
     const stations = ensureRestaurantStationConfig(req.restaurant!);
+    const tables = buildEnrichedTables(state, rid);
 
     res.json({
       kpis: {
@@ -216,6 +378,7 @@ export function registerTenantRoutes(app: Express): void {
         pendingPaymentsCount,
         pendingPaymentsAmount: Math.round(pendingPaymentsAmount * 100) / 100,
       },
+      tables,
       bestSellers,
       salesChart,
       notifications,
@@ -677,33 +840,11 @@ export function registerTenantRoutes(app: Express): void {
   app.get('/api/tenant/tables', requireTenantAuth, (req: TenantRequest, res: Response) => {
     const state = db.get();
     const rid = req.restaurant!.id;
-    const tables = state.restaurantTables
-      .filter((t) => t.restaurantId === rid && t.isActive)
-      .sort((a, b) => a.tableNumber.localeCompare(b.tableNumber, undefined, { numeric: true }))
-      .map((t) => {
-        const activeNfcTag =
-          state.nfcTags.find((n) => n.restaurantId === rid && n.tableId === t.id && n.isActive) ||
-          null;
-        const activeSession =
-          state.tableSessions.find(
-            (s) => s.restaurantId === rid && s.tableId === t.id && s.status !== 'closed',
-          ) || null;
-        const sessionOrders = activeSession
-          ? state.orders.filter(
-              (o) => o.restaurantId === rid && o.sessionId === activeSession.id && o.status !== 'cancelled',
-            )
-          : [];
-        const runningTotal = sessionOrders.reduce((s, o) => s + o.subtotal, 0);
-        return {
-          ...t,
-          activeNfcTag,
-          activeSessionId: activeSession?.id || null,
-          runningTotal: Math.round(runningTotal * 100) / 100,
-          openOrdersCount: sessionOrders.length,
-        };
-      });
+    const tables = buildEnrichedTables(state, rid);
     res.json({
       tables,
+      allowRestaurantTableControl: Boolean(req.restaurant!.allowRestaurantTableControl),
+      subscriptionRequired: req.restaurant!.subscriptionRequired !== false,
       adminContact: {
         email: state.platformSettings.supportEmail || 'rkg606008@gmail.com',
         phone: state.platformSettings.supportPhone || '8962941437',
@@ -714,10 +855,120 @@ export function registerTenantRoutes(app: Express): void {
   app.post(
     '/api/tenant/tables',
     requireTenantAuth,
-    (_req: TenantRequest, res: Response) => {
-      res.status(403).json({
-        error: 'Tables are assigned by Admin. Please request more tables via SMS or Email.',
+    requirePermission('tables.manage'),
+    requireActiveSubscription,
+    (req: TenantRequest, res: Response) => {
+      const rest = req.restaurant!;
+      if (!rest.allowRestaurantTableControl) {
+        res.status(403).json({
+          error:
+            'Tables are assigned by Admin. Ask Admin to turn ON Table Control for your restaurant, or request more tables via SMS/Email.',
+        });
+        return;
+      }
+
+      const schema = z.object({
+        tableNumber: z.string().trim().max(20).optional(),
+        label: z.string().trim().max(40).optional(),
+        capacity: z.number().int().min(1).max(40).optional(),
       });
+      const parsed = schema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid table details.' });
+        return;
+      }
+
+      const state = db.get();
+      const rid = rest.id;
+      const existingAll = state.restaurantTables.filter((t) => t.restaurantId === rid);
+      const activeCount = existingAll.filter((t) => t.isActive).length;
+      if (activeCount >= 200) {
+        res.status(400).json({ error: 'Maximum limit of 200 active tables reached.' });
+        return;
+      }
+
+      let candidate = (parsed.data.tableNumber || '').trim();
+      const activeNumbers = new Set(
+        existingAll.filter((t) => t.isActive).map((t) => t.tableNumber.toLowerCase()),
+      );
+
+      if (!candidate) {
+        let nextNum = 1;
+        candidate = String(nextNum).padStart(2, '0');
+        while (activeNumbers.has(candidate.toLowerCase())) {
+          nextNum += 1;
+          candidate = String(nextNum).padStart(2, '0');
+        }
+      } else if (activeNumbers.has(candidate.toLowerCase())) {
+        res.status(409).json({ error: `Table "${candidate}" already exists.` });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const existingInactive = existingAll.find(
+        (t) => !t.isActive && t.tableNumber.toLowerCase() === candidate.toLowerCase(),
+      );
+
+      let tableId: string;
+      if (existingInactive) {
+        existingInactive.isActive = true;
+        existingInactive.label = parsed.data.label || existingInactive.label || `Table ${candidate}`;
+        existingInactive.capacity = parsed.data.capacity ?? existingInactive.capacity ?? 4;
+        existingInactive.status = 'available';
+        existingInactive.mergedIntoTableId = null;
+        tableId = existingInactive.id;
+      } else {
+        tableId = crypto.randomUUID();
+        state.restaurantTables.push({
+          id: tableId,
+          restaurantId: rid,
+          tableNumber: candidate,
+          label: parsed.data.label || `Table ${candidate}`,
+          capacity: parsed.data.capacity ?? 4,
+          status: 'available',
+          mergedIntoTableId: null,
+          isActive: true,
+        });
+      }
+
+      // Ensure an active signed NFC/QR tag exists
+      for (const oldTag of state.nfcTags.filter(
+        (n) => n.restaurantId === rid && n.tableId === tableId && n.isActive,
+      )) {
+        oldTag.isActive = false;
+        oldTag.deactivatedAt = now;
+      }
+      const tagUid = `TBL-${rest.slug.slice(0, 4).toUpperCase()}-${candidate}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      const signedPath = buildSignedTablePath({
+        restaurantId: rid,
+        slug: rest.slug,
+        tableId,
+        tableNumber: candidate,
+        tagUid,
+      });
+      state.nfcTags.push({
+        id: crypto.randomUUID(),
+        restaurantId: rid,
+        tableId,
+        tagUid,
+        nfcUrl: signedPath,
+        isActive: true,
+        deactivatedAt: null,
+        createdAt: now,
+      });
+
+      db.addAudit(
+        rid,
+        req.userProfile!.fullName,
+        'RESTAURANT_TABLE_ADDED',
+        'table',
+        tableId,
+        { tableNumber: candidate },
+      );
+      db.save();
+      broadcastRestaurantEvent(rid, 'table_updated', { tableId });
+      const enriched = buildEnrichedTables(state, rid).find((t) => t.id === tableId);
+      res.status(201).json({ table: enriched });
     },
   );
 
@@ -755,15 +1006,249 @@ export function registerTenantRoutes(app: Express): void {
     },
   );
 
+  app.post(
+    '/api/tenant/tables/:id/reissue-url',
+    requireTenantAuth,
+    requirePermission('tables.manage'),
+    requireActiveSubscription,
+    (req: TenantRequest, res: Response) => {
+      const rest = req.restaurant!;
+      if (!rest.allowRestaurantTableControl) {
+        res.status(403).json({
+          error: 'URL & NFC rotation is managed by Admin for this restaurant.',
+        });
+        return;
+      }
+      const state = db.get();
+      const rid = rest.id;
+      const table = state.restaurantTables.find(
+        (t) => t.id === req.params.id && t.restaurantId === rid && t.isActive,
+      );
+      if (!table) {
+        res.status(404).json({ error: 'Table not found.' });
+        return;
+      }
+      const now = new Date().toISOString();
+      for (const oldTag of state.nfcTags.filter(
+        (n) => n.restaurantId === rid && n.tableId === table.id && n.isActive,
+      )) {
+        oldTag.isActive = false;
+        oldTag.deactivatedAt = now;
+      }
+      const tagUid = `NFC-${rest.slug.slice(0, 4).toUpperCase()}-${table.tableNumber}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      const signedPath = buildSignedTablePath({
+        restaurantId: rid,
+        slug: rest.slug,
+        tableId: table.id,
+        tableNumber: table.tableNumber,
+        tagUid,
+      });
+      state.nfcTags.push({
+        id: crypto.randomUUID(),
+        restaurantId: rid,
+        tableId: table.id,
+        tagUid,
+        nfcUrl: signedPath,
+        isActive: true,
+        deactivatedAt: null,
+        createdAt: now,
+      });
+      db.save();
+      broadcastRestaurantEvent(rid, 'table_updated', { tableId: table.id });
+      const enriched = buildEnrichedTables(state, rid).find((t) => t.id === table.id);
+      res.json({ table: enriched });
+    },
+  );
+
   app.delete(
     '/api/tenant/tables/:id',
     requireTenantAuth,
-    (_req: TenantRequest, res: Response) => {
-      res.status(403).json({
-        error: 'Tables are managed by Admin. Contact Admin via SMS or Email to change table count.',
+    requirePermission('tables.manage'),
+    requireActiveSubscription,
+    (req: TenantRequest, res: Response) => {
+      const rest = req.restaurant!;
+      if (!rest.allowRestaurantTableControl) {
+        res.status(403).json({
+          error:
+            'Tables are managed by Admin. Ask Admin to enable Table Control for your restaurant or contact Admin via SMS/Email.',
+        });
+        return;
+      }
+      const state = db.get();
+      const rid = rest.id;
+      const table = state.restaurantTables.find(
+        (t) => t.id === req.params.id && t.restaurantId === rid && t.isActive,
+      );
+      if (!table) {
+        res.status(404).json({ error: 'Table not found.' });
+        return;
+      }
+      const now = new Date().toISOString();
+      table.isActive = false;
+      table.status = 'available';
+      table.mergedIntoTableId = null;
+      for (const tag of state.nfcTags.filter(
+        (n) => n.restaurantId === rid && n.tableId === table.id && n.isActive,
+      )) {
+        tag.isActive = false;
+        tag.deactivatedAt = now;
+      }
+      db.addAudit(
+        rid,
+        req.userProfile!.fullName,
+        'RESTAURANT_TABLE_REMOVED',
+        'table',
+        table.id,
+        { tableNumber: table.tableNumber },
+      );
+      db.save();
+      broadcastRestaurantEvent(rid, 'table_updated', { tableId: table.id });
+      res.json({ ok: true });
+    },
+  );
+
+  // ===========================================================================
+  // KITCHEN LOCK-SCREEN WEB PUSH & SMS ORDER ALERTS
+  // ===========================================================================
+  app.get('/api/tenant/kitchen-alerts', requireTenantAuth, (req: TenantRequest, res: Response) => {
+    const state = db.get();
+    const rest = req.restaurant!;
+    const smsGateway = getSmsGatewayInfo();
+    const subs = (state.pushSubscriptions || []).filter((s) => s.restaurantId === rest.id);
+    const recentAlerts = (state.kitchenAlerts || [])
+      .filter((a) => a.restaurantId === rest.id)
+      .slice(0, 20);
+
+    res.json({
+      vapidPublicKey: getVapidPublicKey(),
+      smsGatewayConfigured: smsGateway.configured,
+      smsProviderName: smsGateway.provider,
+      kitchenSmsEnabled: rest.kitchenSmsEnabled !== false,
+      kitchenAlertPhone: rest.kitchenAlertPhone || rest.mobile || '',
+      pushSubscriptionsCount: subs.length,
+      recentAlerts,
+    });
+  });
+
+  app.patch(
+    '/api/tenant/kitchen-alerts/settings',
+    requireTenantAuth,
+    (req: TenantRequest, res: Response) => {
+      const schema = z.object({
+        kitchenSmsEnabled: z.boolean().optional(),
+        kitchenAlertPhone: z.string().trim().max(30).optional(),
+      });
+      const parsed = schema.safeParse(req.body || {});
+      if (!parsed.success) {
+        res.status(400).json({ error: 'Invalid kitchen alert settings.' });
+        return;
+      }
+      const rest = req.restaurant!;
+      if (typeof parsed.data.kitchenSmsEnabled === 'boolean') {
+        rest.kitchenSmsEnabled = parsed.data.kitchenSmsEnabled;
+      }
+      if (typeof parsed.data.kitchenAlertPhone === 'string') {
+        rest.kitchenAlertPhone = parsed.data.kitchenAlertPhone.trim();
+      }
+      db.save();
+      res.json({
+        kitchenSmsEnabled: rest.kitchenSmsEnabled !== false,
+        kitchenAlertPhone: rest.kitchenAlertPhone || rest.mobile || '',
       });
     },
   );
+
+  app.post('/api/tenant/push/subscribe', requireTenantAuth, (req: TenantRequest, res: Response) => {
+    const schema = z.object({
+      endpoint: z.string().url().max(2000),
+      keys: z.object({
+        p256dh: z.string().min(10).max(500),
+        auth: z.string().min(6).max(200),
+      }),
+      deviceLabel: z.string().trim().max(80).optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid push subscription payload.' });
+      return;
+    }
+
+    const state = db.get();
+    if (!state.pushSubscriptions) state.pushSubscriptions = [];
+    const rid = req.restaurant!.id;
+    const existing = state.pushSubscriptions.find(
+      (s) => s.restaurantId === rid && s.endpoint === parsed.data.endpoint,
+    );
+    if (existing) {
+      existing.keys = parsed.data.keys;
+      existing.profileId = req.userProfile!.id;
+      existing.deviceLabel = parsed.data.deviceLabel || existing.deviceLabel;
+    } else {
+      state.pushSubscriptions.push({
+        id: crypto.randomUUID(),
+        restaurantId: rid,
+        profileId: req.userProfile!.id,
+        deviceLabel: parsed.data.deviceLabel || 'Kitchen Device',
+        endpoint: parsed.data.endpoint,
+        keys: parsed.data.keys,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    db.save();
+    const count = state.pushSubscriptions.filter((s) => s.restaurantId === rid).length;
+    res.json({ ok: true, pushSubscriptionsCount: count });
+  });
+
+  app.post('/api/tenant/push/unsubscribe', requireTenantAuth, (req: TenantRequest, res: Response) => {
+    const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint : '';
+    const state = db.get();
+    const rid = req.restaurant!.id;
+    if (state.pushSubscriptions) {
+      state.pushSubscriptions = state.pushSubscriptions.filter(
+        (s) => !(s.restaurantId === rid && (!endpoint || s.endpoint === endpoint)),
+      );
+      db.save();
+    }
+    const count = (state.pushSubscriptions || []).filter((s) => s.restaurantId === rid).length;
+    res.json({ ok: true, pushSubscriptionsCount: count });
+  });
+
+  app.post('/api/tenant/push/test', requireTenantAuth, async (req: TenantRequest, res: Response) => {
+    try {
+      const rest = req.restaurant!;
+      const alertLog = await dispatchKitchenOrderAlerts({
+        restaurant: rest,
+        order: {
+          id: `test-${Date.now()}`,
+          orderNumber: 'TEST-01',
+          tableNumber: '01',
+          subtotal: 0,
+          specialInstructions: 'Test lock-screen kitchen notification & SMS alert',
+          items: [
+            {
+              id: 'test-item',
+              restaurantId: rest.id,
+              orderId: 'test',
+              menuItemId: 'test',
+              variantId: null,
+              itemName: 'Kitchen Alert Test',
+              variantName: null,
+              quantity: 1,
+              unitPrice: 0,
+              addons: [],
+              lineTotal: 0,
+              instructions: '',
+            },
+          ],
+        },
+      });
+      res.json({ ok: true, alert: alertLog });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to send test alert.',
+      });
+    }
+  });
 
   app.post(
     '/api/tenant/tables/:id/nfc-rotate',
@@ -852,6 +1337,7 @@ export function registerTenantRoutes(app: Express): void {
         mergedTable: secondary.tableNumber,
       });
       db.save();
+      broadcastRestaurantEvent(rid, 'table_updated', { primaryTableId, secondaryTableId });
       res.json({ ok: true });
     },
   );
@@ -988,7 +1474,15 @@ export function registerTenantRoutes(app: Express): void {
       state.orders.unshift(order);
       effectiveTable.status = 'order_pending';
       db.save();
-      broadcastRestaurantEvent(rid, 'order_created', { orderId, tableNumber: effectiveTable.tableNumber });
+      broadcastRestaurantEvent(rid, 'order_created', {
+        orderId,
+        orderNumber,
+        source: 'staff_pos',
+        tableId: effectiveTable.id,
+        tableNumber: effectiveTable.tableNumber,
+        items: orderItems.map((i) => ({ quantity: i.quantity, itemName: i.itemName })),
+      });
+      broadcastRestaurantEvent(rid, 'table_updated', { tableId: effectiveTable.id });
       res.status(201).json({ order });
     },
   );
@@ -1046,6 +1540,7 @@ export function registerTenantRoutes(app: Express): void {
       }
 
       broadcastRestaurantEvent(rid, 'order_updated', { orderId: order.id, status: nextStatus });
+      broadcastRestaurantEvent(rid, 'table_updated', { tableId: order.tableId });
       res.json({ order, bill: syncedBill });
     },
   );
@@ -1751,6 +2246,7 @@ export function registerTenantRoutes(app: Express): void {
       n.isRead = true;
     }
     db.save();
+    broadcastRestaurantEvent(rid, 'table_updated', { notificationsRead: true });
     res.json({ ok: true });
   });
 

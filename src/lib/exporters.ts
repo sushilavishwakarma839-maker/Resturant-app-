@@ -31,6 +31,47 @@ export function formatDateTime(iso: string): string {
   }
 }
 
+export function buildTablePath(restaurantSlug: string, tableNumber: string): string {
+  return `/r/${encodeURIComponent(restaurantSlug.trim())}/t/${encodeURIComponent(tableNumber.trim())}`;
+}
+
+export function buildFullTableUrl(tablePath: string): string {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const normalizedPath = tablePath.startsWith('/') ? tablePath : `/${tablePath}`;
+  return `${origin}${normalizedPath}`;
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below for iframe permissions-policy contexts
+    }
+  }
+  if (typeof document !== 'undefined') {
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', 'true');
+      textarea.style.position = 'fixed';
+      textarea.style.left = '-9999px';
+      textarea.style.top = '0';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      const copied = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return copied;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export async function generateQrDataUrl(fullUrl: string): Promise<string> {
   return QRCode.toDataURL(fullUrl, {
     width: 360,

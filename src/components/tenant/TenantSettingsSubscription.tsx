@@ -1,8 +1,9 @@
-import { Building2, Check, CreditCard, Headphones, Loader2, Save } from 'lucide-react';
+import { Building2, Check, Cloud, CreditCard, Headphones, Loader2, Save } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { apiFetch } from '../../lib/api';
 import { formatMoney } from '../../lib/exporters';
 import type { AuthSession, PaymentMethod, SubscriptionPlan, TaxSettings } from '../../types/saas';
+import { useFirebase } from '../FirebaseProvider';
 
 interface TenantSettingsSubscriptionProps {
   session: AuthSession;
@@ -18,6 +19,7 @@ export function TenantSettingsSubscription({
   onNotify,
 }: TenantSettingsSubscriptionProps) {
   const rest = session.restaurant!;
+  const { firebaseUser, signingIn, signInWithGoogle, signOutFirebase } = useFirebase();
   const [plans, setPlans] = useState<SubscriptionPlan[]>([]);
   const [loadingPlans, setLoadingPlans] = useState(true);
 
@@ -199,7 +201,7 @@ export function TenantSettingsSubscription({
       });
       setTicketSubject('');
       setTicketMessage('');
-      onNotify('Support ticket sent to TablePulse Admin.');
+      onNotify('Support ticket sent to Resturant - Hub Admin.');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to submit ticket.');
     } finally {
@@ -211,6 +213,52 @@ export function TenantSettingsSubscription({
 
   return (
     <div className="space-y-6">
+      {/* Permanent Cloud Account Backup */}
+      <section className="bg-white border border-[#E5E2DC] rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 min-w-0">
+        <div className="min-w-0">
+          <p className="text-xs text-stone-500 inline-flex items-center gap-1.5">
+            <Cloud className="w-3.5 h-3.5 text-[#15803D]" strokeWidth={1.75} />
+            Permanent Cloud Backup (Firestore)
+          </p>
+          <h2 className="mt-1 text-base font-display font-bold text-stone-900 leading-snug">
+            {firebaseUser?.emailVerified
+              ? 'Restaurant account auto-backup is active'
+              : 'Connect Google to permanently save this restaurant account'}
+          </h2>
+          <p className="mt-0.5 text-xs text-stone-600 leading-relaxed break-words">
+            {firebaseUser?.emailVerified
+              ? `Connected to ${firebaseUser.email}. Your restaurant details, tables, and menu automatically sync and restore across server restarts.`
+              : 'Sign in with Google once so your restaurant account, tables, and menu never disappear when the server restarts.'}
+          </p>
+        </div>
+        <div className="shrink-0 flex items-center gap-2">
+          {firebaseUser?.emailVerified ? (
+            <button
+              type="button"
+              onClick={() => void signOutFirebase()}
+              className="h-9 px-3.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg cursor-pointer"
+            >
+              Disconnect
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={signingIn}
+              onClick={async () => {
+                const u = await signInWithGoogle();
+                if (u) {
+                  onNotify(`Connected Google Cloud Backup (${u.email}). Syncing your restaurant now...`);
+                }
+              }}
+              className="h-9 px-4 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] disabled:opacity-50 rounded-lg inline-flex items-center gap-2 cursor-pointer"
+            >
+              {signingIn && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              Connect Google Backup
+            </button>
+          )}
+        </div>
+      </section>
+
       {/* Subscription Renewal & Status Panel */}
       <section className="bg-white border border-[#E5E2DC] rounded-xl p-4 sm:p-6 space-y-5 min-w-0">
         <div className="flex flex-wrap items-start justify-between gap-4">

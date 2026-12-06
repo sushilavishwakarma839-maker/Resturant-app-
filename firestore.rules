@@ -100,6 +100,70 @@ service cloud.firestore {
       data.updatedAt is timestamp;
     }
 
+    function isValidRestaurantPrivateDetails(data, restaurantId) {
+      return data.keys().hasAll(['restaurantId', 'ownerUid', 'ownerName', 'ownerEmail', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'restaurantId', 'ownerUid', 'ownerName', 'ownerEmail',
+          'mobile', 'address', 'gstin', 'openingHours', 'description', 'updatedAt'
+        ]) &&
+        data.restaurantId is string && data.restaurantId == restaurantId && isValidId(data.restaurantId) &&
+        data.ownerUid is string && isValidId(data.ownerUid) &&
+        data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 100 &&
+        data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200 &&
+        (!('mobile' in data) || (data.mobile is string && data.mobile.size() <= 30)) &&
+        (!('address' in data) || (data.address is string && data.address.size() <= 240)) &&
+        (!('gstin' in data) || (data.gstin is string && data.gstin.size() <= 30)) &&
+        (!('openingHours' in data) || (data.openingHours is string && data.openingHours.size() <= 80)) &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 500)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRestaurantTableDoc(data, restaurantId, tableId) {
+      return data.keys().hasAll([
+        'tableId', 'restaurantId', 'ownerUid', 'tableNumber',
+        'label', 'capacity', 'isActive', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'tableId', 'restaurantId', 'ownerUid', 'tableNumber',
+        'label', 'capacity', 'isActive', 'createdAt', 'updatedAt'
+      ]) &&
+      data.tableId is string && data.tableId == tableId && isValidId(data.tableId) &&
+      data.restaurantId is string && data.restaurantId == restaurantId && isValidId(data.restaurantId) &&
+      data.ownerUid is string && isValidId(data.ownerUid) &&
+      data.tableNumber is string && data.tableNumber.size() >= 1 && data.tableNumber.size() <= 20 &&
+      data.label is string && data.label.size() >= 1 && data.label.size() <= 80 &&
+      data.capacity is number && data.capacity >= 1 && data.capacity <= 100 &&
+      data.isActive is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidRestaurantMenuItemDoc(data, restaurantId, itemId) {
+      return data.keys().hasAll([
+        'itemId', 'restaurantId', 'ownerUid', 'categoryName',
+        'name', 'price', 'dietaryType', 'isAvailable', 'prepTimeMins', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'itemId', 'restaurantId', 'ownerUid', 'categoryName',
+        'name', 'description', 'price', 'halfPrice', 'dietaryType',
+        'isAvailable', 'prepTimeMins', 'imageUrl', 'createdAt', 'updatedAt'
+      ]) &&
+      data.itemId is string && data.itemId == itemId && isValidId(data.itemId) &&
+      data.restaurantId is string && data.restaurantId == restaurantId && isValidId(data.restaurantId) &&
+      data.ownerUid is string && isValidId(data.ownerUid) &&
+      data.categoryName is string && data.categoryName.size() >= 1 && data.categoryName.size() <= 80 &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+      (!('description' in data) || (data.description is string && data.description.size() <= 500)) &&
+      data.price is number && data.price >= 0 && data.price <= 1000000 &&
+      (!('halfPrice' in data) || (data.halfPrice is number && data.halfPrice >= 0 && data.halfPrice <= 1000000)) &&
+      data.dietaryType is string && data.dietaryType in ['veg', 'non_veg', 'vegan', 'egg'] &&
+      data.isAvailable is bool &&
+      data.prepTimeMins is number && data.prepTimeMins >= 0 && data.prepTimeMins <= 240 &&
+      (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 500)) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
     function isValidRestaurantMember(data, restaurantId, memberId) {
       return data.keys().hasAll(['uid', 'restaurantId', 'role', 'isActive', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly(['uid', 'restaurantId', 'role', 'isActive', 'createdAt', 'updatedAt']) &&
@@ -222,6 +286,137 @@ service cloud.firestore {
             ]))
         );
       allow delete: if isValidId(restaurantId) && isAdmin();
+
+      match /private/{docId} {
+        allow get: if isValidId(restaurantId) && isValidId(docId) && docId == 'details' && isSignedIn() &&
+          restaurantExists(restaurantId) && (
+            restaurantOwnerUid(restaurantId) == request.auth.uid ||
+            isAdmin()
+          );
+        allow list: if false;
+        allow create: if isVerifiedUser() &&
+          isValidId(restaurantId) &&
+          isValidId(docId) &&
+          docId == 'details' &&
+          isValidRestaurantPrivateDetails(incoming(), restaurantId) &&
+          incoming().updatedAt == request.time &&
+          restaurantExists(restaurantId) &&
+          incoming().ownerUid == restaurantOwnerUid(restaurantId) && (
+            restaurantOwnerUid(restaurantId) == request.auth.uid ||
+            isAdmin()
+          );
+        allow update: if isVerifiedUser() &&
+          isValidId(restaurantId) &&
+          isValidId(docId) &&
+          docId == 'details' &&
+          isValidRestaurantPrivateDetails(incoming(), restaurantId) &&
+          incoming().restaurantId == existing().restaurantId &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().updatedAt == request.time &&
+          restaurantExists(restaurantId) && (
+            isAdmin() ||
+            (restaurantOwnerUid(restaurantId) == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'ownerName', 'ownerEmail', 'mobile', 'address', 'gstin', 'openingHours', 'description', 'updatedAt'
+              ]))
+          );
+        allow delete: if isValidId(restaurantId) && isValidId(docId) && isAdmin();
+      }
+
+      match /tables/{tableId} {
+        allow get: if isValidId(restaurantId) && isValidId(tableId) && isSignedIn() &&
+          restaurantExists(restaurantId) && (
+            restaurantOwnerUid(restaurantId) == request.auth.uid ||
+            isAdmin() ||
+            isActiveMember(restaurantId)
+          );
+        allow list: if isSignedIn() && (
+          resource.data.ownerUid == request.auth.uid ||
+          isAdmin()
+        );
+        allow create: if isVerifiedUser() &&
+          isValidId(restaurantId) &&
+          isValidId(tableId) &&
+          isValidRestaurantTableDoc(incoming(), restaurantId, tableId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          restaurantExists(restaurantId) &&
+          incoming().ownerUid == restaurantOwnerUid(restaurantId) && (
+            restaurantOwnerUid(restaurantId) == request.auth.uid ||
+            isAdmin()
+          );
+        allow update: if isVerifiedUser() &&
+          isValidId(restaurantId) &&
+          isValidId(tableId) &&
+          isValidRestaurantTableDoc(incoming(), restaurantId, tableId) &&
+          incoming().tableId == existing().tableId &&
+          incoming().restaurantId == existing().restaurantId &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          restaurantExists(restaurantId) && (
+            isAdmin() ||
+            (restaurantOwnerUid(restaurantId) == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'tableNumber', 'label', 'capacity', 'isActive', 'updatedAt'
+              ]))
+          );
+        allow delete: if isVerifiedUser() &&
+          isValidId(restaurantId) &&
+          isValidId(tableId) &&
+          restaurantExists(restaurantId) && (
+            restaurantOwnerUid(restaurantId) == request.auth.uid ||
+            isAdmin()
+          );
+      }
+
+      match /menuItems/{itemId} {
+        allow get: if isValidId(restaurantId) && isValidId(itemId) && isSignedIn() &&
+          restaurantExists(restaurantId) && (
+            restaurantOwnerUid(restaurantId) == request.auth.uid ||
+            isAdmin() ||
+            isActiveMember(restaurantId)
+          );
+        allow list: if isSignedIn() && (
+          resource.data.ownerUid == request.auth.uid ||
+          isAdmin()
+        );
+        allow create: if isVerifiedUser() &&
+          isValidId(restaurantId) &&
+          isValidId(itemId) &&
+          isValidRestaurantMenuItemDoc(incoming(), restaurantId, itemId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          restaurantExists(restaurantId) &&
+          incoming().ownerUid == restaurantOwnerUid(restaurantId) && (
+            restaurantOwnerUid(restaurantId) == request.auth.uid ||
+            isAdmin()
+          );
+        allow update: if isVerifiedUser() &&
+          isValidId(restaurantId) &&
+          isValidId(itemId) &&
+          isValidRestaurantMenuItemDoc(incoming(), restaurantId, itemId) &&
+          incoming().itemId == existing().itemId &&
+          incoming().restaurantId == existing().restaurantId &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          restaurantExists(restaurantId) && (
+            isAdmin() ||
+            (restaurantOwnerUid(restaurantId) == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'categoryName', 'name', 'description', 'price', 'halfPrice',
+                'dietaryType', 'isAvailable', 'prepTimeMins', 'imageUrl', 'updatedAt'
+              ]))
+          );
+        allow delete: if isVerifiedUser() &&
+          isValidId(restaurantId) &&
+          isValidId(itemId) &&
+          restaurantExists(restaurantId) && (
+            restaurantOwnerUid(restaurantId) == request.auth.uid ||
+            isAdmin()
+          );
+      }
 
       match /members/{memberId} {
         allow get: if isValidId(restaurantId) && isValidId(memberId) && isSignedIn() && (

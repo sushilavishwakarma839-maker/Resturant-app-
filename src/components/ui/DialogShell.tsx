@@ -1,5 +1,5 @@
 import { AlertTriangle, Eye, EyeOff, Loader2, X } from 'lucide-react';
-import { useEffect, useState, type InputHTMLAttributes, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type InputHTMLAttributes, type ReactNode } from 'react';
 
 interface ModalShellProps {
   open: boolean;
@@ -22,10 +22,13 @@ export function ModalShell({
   zIndexClass = 'z-50',
   children,
 }: ModalShellProps) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     if (!open) return;
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     document.addEventListener('keydown', handleKey);
     const prevOverflow = document.body.style.overflow;
@@ -34,7 +37,7 @@ export function ModalShell({
       document.removeEventListener('keydown', handleKey);
       document.body.style.overflow = prevOverflow;
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 

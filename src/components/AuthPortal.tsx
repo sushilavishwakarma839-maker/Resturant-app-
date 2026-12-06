@@ -1,7 +1,13 @@
 import { ArrowLeft, Loader2 } from 'lucide-react';
 import { useEffect, useState, type FormEvent } from 'react';
 import { apiFetch, setAuthToken } from '../lib/api';
+import {
+  getFirebaseIdToken,
+  loadCloudRestaurantsForRestore,
+  syncFullRestaurantToFirestore,
+} from '../lib/firebase';
 import type { AuthSession } from '../types/saas';
+import { useFirebase } from './FirebaseProvider';
 import { PasswordInput } from './ui/DialogShell';
 
 interface AuthPortalProps {
@@ -17,10 +23,13 @@ export function AuthPortal({
   onAuthenticated,
   onBack,
 }: AuthPortalProps) {
+  const { firebaseUser, signInWithGoogle, signingIn } = useFirebase();
   const [mode, setMode] = useState<'login' | 'register'>(initialMode);
 
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [infoNotice, setInfoNotice] = useState<string | null>(null);
 
   // Log In fields
   const [identifier, setIdentifier] = useState('');
@@ -45,7 +54,7 @@ export function AuthPortal({
   const handleLogin = async (e: FormEvent) => {
     e.preventDefault();
     if (!identifier.trim() || !password) {
-      setError('Enter your email or username and password.');
+      setError('Enter your email, mobile, restaurant name, or code and password.');
       return;
     }
     setError(null);
@@ -95,11 +104,85 @@ export function AuthPortal({
         },
       });
       setAuthToken(session.token);
+      if (session.restaurant && firebaseUser?.emailVerified) {
+        const rest = session.restaurant;
+        void syncFullRestaurantToFirestore({
+          restaurantId: rest.id,
+          slug: rest.slug,
+          name: rest.name,
+          restaurantType: rest.restaurantType,
+          currency: rest.currency,
+          accountStatus: rest.accountStatus,
+          ownerName: session.profile.fullName,
+          ownerEmail: session.profile.email,
+          mobile: rest.mobile,
+          address: rest.address,
+          gstin: rest.gstin,
+          openingHours: rest.openingHours,
+          description: rest.description,
+          tables: [1, 2, 3, 4].map((i) => ({
+            tableId: `tbl-${rest.slug}-${String(i).padStart(2, '0')}`,
+            tableNumber: String(i).padStart(2, '0'),
+            label: `Table ${String(i).padStart(2, '0')}`,
+            capacity: i % 2 === 0 ? 4 : 2,
+            isActive: true,
+          })),
+          menuItems: [],
+          lastSyncedBy: session.profile.fullName,
+        }).catch(() => {
+          // Non-blocking immediate cloud backup
+        });
+      }
       onAuthenticated(session);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create account.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleGoogleContinue = async () => {
+    setError(null);
+    setInfoNotice(null);
+    setGoogleLoading(true);
+    try {
+      const user = await signInWithGoogle();
+      if (!user) {
+        setGoogleLoading(false);
+        return;
+      }
+      const idToken = await getFirebaseIdToken(true);
+      if (!idToken) {
+        setError('Please sign in with a verified Google account.');
+        return;
+      }
+      const cloudRestaurants = await loadCloudRestaurantsForRestore().catch(() => []);
+      const res = await apiFetch<{
+        session?: AuthSession;
+        needsOnboarding?: boolean;
+        googleProfile?: { email: string; name: string };
+      }>('/api/auth/google-session', {
+        method: 'POST',
+        auth: false,
+        body: { idToken, cloudRestaurants },
+      });
+
+      if (res.session) {
+        setAuthToken(res.session.token);
+        onAuthenticated(res.session);
+        return;
+      }
+
+      if (res.needsOnboarding && res.googleProfile) {
+        setMode('register');
+        if (!ownerName) setOwnerName(res.googleProfile.name || '');
+        if (!regEmail) setRegEmail(res.googleProfile.email || '');
+        setInfoNotice('Google connected. Complete your restaurant details below to save your account permanently to the cloud.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to sign in with Google.');
+    } finally {
+      setGoogleLoading(false);
     }
   };
 
@@ -114,7 +197,7 @@ export function AuthPortal({
           <ArrowLeft className="w-4 h-4" strokeWidth={1.75} />
           Back
         </button>
-        <span className="text-sm font-display font-bold tracking-tight text-stone-900">TablePulse</span>
+        <span className="text-sm font-display font-bold tracking-tight text-stone-900">Resturant - Hub</span>
       </header>
 
       <main className="flex-1 flex items-center justify-center px-4 py-6 sm:py-8">
@@ -168,13 +251,19 @@ export function AuthPortal({
             </div>
           )}
 
+          {infoNotice && (
+            <div className="mb-4 px-3.5 py-2.5 rounded-lg bg-[#F0FDF4] border border-[#BBF7D0] text-xs sm:text-[13px] font-medium text-[#166534] leading-relaxed break-words">
+              {infoNotice}
+            </div>
+          )}
+
           {mode === 'login' && (
             <form onSubmit={handleLogin} className="space-y-4">
               <h1 className="text-xl font-display font-bold text-stone-900 leading-tight">Log in</h1>
 
               <div>
                 <label htmlFor="login-identifier" className="block text-xs font-medium text-stone-700 mb-1.5">
-                  Email or Staff Username
+                  Email, Mobile, Restaurant Name, or Code
                 </label>
                 <input
                   id="login-identifier"
@@ -380,6 +469,39 @@ export function AuthPortal({
               </button>
             </form>
           )}
+
+          <div className="mt-5 pt-4 border-t border-[#ECE9E3]">
+            <button
+              type="button"
+              onClick={handleGoogleContinue}
+              disabled={googleLoading || signingIn || loading}
+              className="w-full h-10 px-4 text-xs sm:text-sm font-semibold text-stone-800 bg-white hover:bg-stone-50 border border-stone-300 disabled:opacity-50 rounded-lg inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              {googleLoading || signingIn ? (
+                <Loader2 className="w-4 h-4 animate-spin text-[#15803D]" />
+              ) : (
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="#4285F4"
+                    d="M23.49 12.27c0-.79-.07-1.54-.2-2.27H12v4.3h6.45a5.52 5.52 0 0 1-2.39 3.62v3h3.87c2.26-2.08 3.56-5.15 3.56-8.65z"
+                  />
+                  <path
+                    fill="#34A853"
+                    d="M12 24c3.24 0 5.95-1.07 7.93-2.9l-3.87-3a7.17 7.17 0 0 1-10.68-3.77H1.38v3.1A12 12 0 0 0 12 24z"
+                  />
+                  <path
+                    fill="#FBBC05"
+                    d="M5.38 14.33a7.2 7.2 0 0 1 0-4.66V6.57H1.38a12 12 0 0 0 0 10.86l4-3.1z"
+                  />
+                  <path
+                    fill="#EA4335"
+                    d="M12 4.75c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.38 6.57l4 3.1A7.16 7.16 0 0 1 12 4.75z"
+                  />
+                </svg>
+              )}
+              <span>{googleLoading || signingIn ? 'Connecting Google...' : 'Continue with Google (Cloud Backup)'}</span>
+            </button>
+          </div>
         </div>
       </main>
     </div>

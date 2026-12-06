@@ -63,7 +63,26 @@ export interface Restaurant {
   selfOrderingEnabled: boolean;
   kitchenScreenEnabled?: boolean;
   billCounterEnabled?: boolean;
+  allowRestaurantTableControl?: boolean;
+  subscriptionRequired?: boolean;
+  kitchenSmsEnabled?: boolean;
+  kitchenAlertPhone?: string;
   accountStatus: AccountStatus;
+  createdAt: string;
+}
+
+export interface KitchenAlertLog {
+  id: string;
+  restaurantId: string;
+  orderId: string;
+  orderNumber: string;
+  tableNumber: string;
+  recipientPhone: string;
+  message: string;
+  smsStatus: 'sent' | 'logged_no_gateway' | 'disabled' | 'failed';
+  smsProvider: string;
+  smsError?: string;
+  pushSentCount: number;
   createdAt: string;
 }
 
@@ -202,6 +221,22 @@ export interface NfcTag {
   createdAt: string;
 }
 
+export interface TableActiveOrderSummary {
+  id: string;
+  orderNumber: string;
+  status: OrderStatus;
+  subtotal: number;
+  createdAt: string;
+  specialInstructions: string;
+  items: Array<{
+    id: string;
+    itemName: string;
+    variantName: string | null;
+    quantity: number;
+    lineTotal: number;
+  }>;
+}
+
 export interface RestaurantTable {
   id: string;
   restaurantId: string;
@@ -211,10 +246,15 @@ export interface RestaurantTable {
   status: TableStatus;
   mergedIntoTableId: string | null;
   isActive: boolean;
+  tablePath?: string;
   activeNfcTag?: NfcTag | null;
   activeSessionId?: string | null;
   runningTotal?: number;
   openOrdersCount?: number;
+  pendingBillAmount?: number;
+  needsWaiterAssistance?: boolean;
+  lastActivityAt?: string | null;
+  activeOrders?: TableActiveOrderSummary[];
 }
 
 export interface TableSession {

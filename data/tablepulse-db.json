@@ -251,6 +251,62 @@
         "orders.view",
         "orders.update"
       ]
+    },
+    {
+      "id": "1ac30eff-3c3f-4770-945c-01bd251afb58",
+      "restaurantId": "c510e0df-cfeb-4bf1-b5b8-f5cedcbc74b2",
+      "name": "Manager",
+      "slug": "manager",
+      "isSystem": true,
+      "permissionKeys": [
+        "menu.view",
+        "menu.edit",
+        "orders.view",
+        "orders.create",
+        "orders.update",
+        "bills.generate",
+        "payments.accept",
+        "reports.view",
+        "tables.manage"
+      ]
+    },
+    {
+      "id": "20724c9a-26bd-4f99-aa4a-e3b5370221d9",
+      "restaurantId": "c510e0df-cfeb-4bf1-b5b8-f5cedcbc74b2",
+      "name": "Cashier",
+      "slug": "cashier",
+      "isSystem": true,
+      "permissionKeys": [
+        "menu.view",
+        "orders.view",
+        "bills.generate",
+        "payments.accept",
+        "reports.view"
+      ]
+    },
+    {
+      "id": "6e7cbedb-e5eb-4977-8581-2d4d607c0143",
+      "restaurantId": "c510e0df-cfeb-4bf1-b5b8-f5cedcbc74b2",
+      "name": "Waiter",
+      "slug": "waiter",
+      "isSystem": true,
+      "permissionKeys": [
+        "menu.view",
+        "orders.view",
+        "orders.create",
+        "orders.update"
+      ]
+    },
+    {
+      "id": "7b14be6a-01d0-465a-a182-5de2c673155a",
+      "restaurantId": "c510e0df-cfeb-4bf1-b5b8-f5cedcbc74b2",
+      "name": "Kitchen Staff",
+      "slug": "kitchen",
+      "isSystem": true,
+      "permissionKeys": [
+        "orders.view",
+        "orders.update"
+      ]
     }
   ],
   "restaurantMembers": [],
@@ -779,6 +835,46 @@
       "status": "available",
       "mergedIntoTableId": null,
       "isActive": false
+    },
+    {
+      "id": "f6296447-dcb1-4e27-8300-45aa82abf7f6",
+      "restaurantId": "c510e0df-cfeb-4bf1-b5b8-f5cedcbc74b2",
+      "tableNumber": "01",
+      "label": "Table 01",
+      "capacity": 2,
+      "status": "available",
+      "mergedIntoTableId": null,
+      "isActive": true
+    },
+    {
+      "id": "4f3789a4-023c-4d17-a592-a075240f66c0",
+      "restaurantId": "c510e0df-cfeb-4bf1-b5b8-f5cedcbc74b2",
+      "tableNumber": "02",
+      "label": "Table 02",
+      "capacity": 4,
+      "status": "available",
+      "mergedIntoTableId": null,
+      "isActive": true
+    },
+    {
+      "id": "68b1ba35-aeb4-4588-8490-350ee3f29165",
+      "restaurantId": "c510e0df-cfeb-4bf1-b5b8-f5cedcbc74b2",
+      "tableNumber": "03",
+      "label": "Table 03",
+      "capacity": 2,
+      "status": "available",
+      "mergedIntoTableId": null,
+      "isActive": true
+    },
+    {
+      "id": "21b079ef-8d49-47aa-9fb4-887cbb759882",
+      "restaurantId": "c510e0df-cfeb-4bf1-b5b8-f5cedcbc74b2",
+      "tableNumber": "04",
+      "label": "Table 04",
+      "capacity": 4,
+      "status": "available",
+      "mergedIntoTableId": null,
+      "isActive": true
     }
   ],
   "nfcTags": [
@@ -1456,6 +1552,15 @@
   ],
   "notifications": [
     {
+      "id": "a7f53e27-36af-4a93-9501-45faf75e85c5",
+      "restaurantId": "c510e0df-cfeb-4bf1-b5b8-f5cedcbc74b2",
+      "type": "welcome",
+      "title": "Welcome to Resturant - Hub (14-Day Trial Active)",
+      "body": "Login Email: testverify-1796557192987@resthub.test · Restaurant Code: verify-kitchen-test · 4 table links starting at /r/verify-kitchen-test/t/01 are ready.",
+      "isRead": false,
+      "createdAt": "2026-12-06T11:39:53.075Z"
+    },
+    {
       "id": "1370ce32-a93b-4f2e-a037-86731acb0b8c",
       "restaurantId": "rest-saffron-hearth",
       "type": "payment_received",
@@ -1684,12 +1789,15 @@
     }
   ],
   "platformSettings": {
-    "platformName": "TablePulse SaaS",
+    "platformName": "Resturant - Hub",
     "defaultTrialDays": 14,
     "defaultGraceDays": 5,
     "supportEmail": "rkg606008@gmail.com",
     "allowSelfRegistration": true,
     "maintenanceMode": false,
     "supportPhone": "8962941437"
-  }
+  },
+  "pushSubscriptions": [],
+  "kitchenAlerts": [],
+  "tables": []
 }

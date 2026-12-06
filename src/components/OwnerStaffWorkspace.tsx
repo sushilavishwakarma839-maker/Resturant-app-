@@ -18,10 +18,20 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { apiFetch, getAuthToken, setAuthToken } from '../lib/api';
 import { formatDateTime, formatMoney } from '../lib/exporters';
-import { subscribeToFirestoreLiveOrders } from '../lib/firebase';
-import type { AuthSession, NotificationItem, StationLinks, TaxSettings } from '../types/saas';
+import { subscribeToFirestoreLiveOrders, syncFullRestaurantToFirestore } from '../lib/firebase';
+import { announceKitchenOrderVoice, unlockKitchenAudio } from '../lib/pwa';
+import type {
+  AuthSession,
+  MenuCategory,
+  MenuItem,
+  NotificationItem,
+  RestaurantTable,
+  StationLinks,
+  TaxSettings,
+} from '../types/saas';
 import { useFirebase } from './FirebaseProvider';
 import { KitchenDisplayBoard } from './tenant/KitchenDisplayBoard';
+import { LiveTableStatusGrid } from './tenant/LiveTableStatusGrid';
 import { MenuManager } from './tenant/MenuManager';
 import { PosBillingManager } from './tenant/PosBillingManager';
 import { ReportsAnalyticsManager } from './tenant/ReportsAnalyticsManager';
@@ -43,6 +53,7 @@ interface DashboardOverview {
     pendingPaymentsCount: number;
     pendingPaymentsAmount: number;
   };
+  tables: RestaurantTable[];
   bestSellers: Array<{ name: string; qty: number; revenue: number }>;
   salesChart: Array<{ date: string; sales: number; orders: number }>;
   notifications: NotificationItem[];
@@ -71,7 +82,25 @@ export function OwnerStaffWorkspace({
     !hasPerm('bills.generate') &&
     !hasPerm('menu.edit');
 
-  const [tab, setTab] = useState<TenantTab>(isKitchenOnly ? 'kds' : 'overview');
+  const [tab, setTab] = useState<TenantTab>(() => {
+    if (typeof window !== 'undefined') {
+      const requested = new URLSearchParams(window.location.search).get('tab') as TenantTab | null;
+      const validTabs: TenantTab[] = [
+        'overview',
+        'tables',
+        'menu',
+        'kds',
+        'pos',
+        'staff',
+        'reports',
+        'settings',
+      ];
+      if (requested && validTabs.includes(requested)) {
+        return requested;
+      }
+    }
+    return isKitchenOnly ? 'kds' : 'overview';
+  });
   const [overview, setOverview] = useState<DashboardOverview | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(true);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -117,16 +146,21 @@ export function OwnerStaffWorkspace({
     };
   }, [notifOpen]);
 
-  const loadDashboard = useCallback(async () => {
-    try {
-      const data = await apiFetch<DashboardOverview>('/api/tenant/dashboard');
-      setOverview(data);
-    } catch (err) {
-      showNotice(err instanceof Error ? err.message : 'Unable to load dashboard.');
-    } finally {
-      setLoadingOverview(false);
-    }
-  }, [showNotice]);
+  const loadDashboard = useCallback(
+    async (silent = false) => {
+      try {
+        const data = await apiFetch<DashboardOverview>('/api/tenant/dashboard');
+        setOverview(data);
+      } catch (err) {
+        if (!silent) {
+          showNotice(err instanceof Error ? err.message : 'Unable to load dashboard.');
+        }
+      } finally {
+        setLoadingOverview(false);
+      }
+    },
+    [showNotice],
+  );
 
   const refreshSession = useCallback(async () => {
     try {
@@ -141,45 +175,178 @@ export function OwnerStaffWorkspace({
 
   useEffect(() => {
     setLoadingOverview(true);
-    void loadDashboard();
+    void loadDashboard(false);
   }, [loadDashboard, restaurant.id]);
 
   const { authReady, firebaseUser } = useFirebase();
 
-  // Real-time SSE + Firebase Firestore live subscription
+  // Unlock browser Web Audio + SpeechSynthesis on first user tap/click so incoming order voice alerts never get blocked
+  useEffect(() => {
+    const unlock = () => unlockKitchenAudio();
+    window.addEventListener('pointerdown', unlock, { passive: true, once: true });
+    window.addEventListener('keydown', unlock, { passive: true, once: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
+
+  // Real-time SSE + Service Worker Push Bridge + Firebase Firestore + 5s live fallback poll
   const firebaseUid = firebaseUser?.uid ?? null;
   useEffect(() => {
     const token = getAuthToken();
     let es: EventSource | null = null;
+    const handleLiveEvent = () => {
+      setRefreshSignal((s) => s + 1);
+      void loadDashboard(true);
+    };
+
+    const handleOrderCreatedEvent = (evt: MessageEvent) => {
+      handleLiveEvent();
+      try {
+        const data = JSON.parse(evt.data) as {
+          orderId?: string;
+          orderNumber?: string;
+          tableNumber?: string;
+          items?: Array<{ quantity: number; itemName: string }>;
+        };
+        const spoke = announceKitchenOrderVoice({
+          orderId: data.orderId,
+          orderNumber: data.orderNumber,
+          tableNumber: data.tableNumber,
+          items: data.items,
+        });
+        if (spoke && data.tableNumber) {
+          showNotice(`New Order · Table ${data.tableNumber} (${data.orderNumber || 'Kitchen Alert'})`);
+        }
+      } catch {
+        announceKitchenOrderVoice({});
+      }
+    };
+
+    const handleSwMessage = (event: MessageEvent) => {
+      const msg = event.data as {
+        type?: string;
+        payload?: { orderId?: string; title?: string; body?: string };
+      } | null;
+      if (msg?.type === 'KITCHEN_ORDER_PUSH' && msg.payload) {
+        handleLiveEvent();
+        announceKitchenOrderVoice({
+          orderId: msg.payload.orderId || undefined,
+          customText: msg.payload.body || msg.payload.title,
+        });
+      }
+    };
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
+
     if (token) {
       es = new EventSource(`/api/tenant/events?token=${encodeURIComponent(token)}`);
-      const handleLiveEvent = () => {
-        setRefreshSignal((s) => s + 1);
-        void loadDashboard();
-      };
-      es.addEventListener('order_created', handleLiveEvent);
+      es.addEventListener('order_created', handleOrderCreatedEvent as EventListener);
       es.addEventListener('order_updated', handleLiveEvent);
       es.addEventListener('bill_updated', handleLiveEvent);
       es.addEventListener('assistance_requested', handleLiveEvent);
       es.addEventListener('payment_received', handleLiveEvent);
       es.addEventListener('table_updated', handleLiveEvent);
+      es.addEventListener('kitchen_alert_logged', handleLiveEvent);
     }
 
     const unsubFirestore = subscribeToFirestoreLiveOrders(
       restaurant.id,
       authReady,
       firebaseUid,
-      () => {
-        setRefreshSignal((s) => s + 1);
-        void loadDashboard();
-      },
+      handleLiveEvent,
     );
+
+    const pollTimer = window.setInterval(() => {
+      setRefreshSignal((s) => s + 1);
+      void loadDashboard(true);
+    }, 5000);
 
     return () => {
       es?.close();
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
       unsubFirestore();
+      window.clearInterval(pollTimer);
     };
-  }, [restaurant.id, authReady, firebaseUid, loadDashboard]);
+  }, [restaurant.id, authReady, firebaseUid, loadDashboard, showNotice]);
+
+  // Automatic Firestore cloud backup whenever the owner has Google Cloud Backup connected
+  useEffect(() => {
+    if (!authReady || !firebaseUser?.emailVerified || !overview) return;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const menuRes = await apiFetch<{ categories: MenuCategory[]; items: MenuItem[] }>('/api/tenant/menu');
+          const catMap = new Map(menuRes.categories.map((c) => [c.id, c.name]));
+          await syncFullRestaurantToFirestore({
+            restaurantId: restaurant.id,
+            slug: restaurant.slug,
+            name: restaurant.name,
+            restaurantType: restaurant.restaurantType,
+            currency: restaurant.currency,
+            accountStatus: restaurant.accountStatus,
+            ownerName: session.profile.fullName,
+            ownerEmail: session.profile.email,
+            mobile: restaurant.mobile,
+            address: restaurant.address,
+            gstin: restaurant.gstin,
+            openingHours: restaurant.openingHours,
+            description: restaurant.description,
+            tables: overview.tables.map((t) => ({
+              tableId: t.id,
+              tableNumber: t.tableNumber,
+              label: t.label,
+              capacity: t.capacity,
+              isActive: t.isActive,
+            })),
+            menuItems: menuRes.items.map((item) => {
+              const halfVar = item.variants.find((v) => v.name.trim().toLowerCase() === 'half');
+              const halfPrice = halfVar ? Math.max(0, Math.round((item.price + halfVar.priceDelta) * 100) / 100) : undefined;
+              return {
+                itemId: item.id,
+                categoryName: catMap.get(item.categoryId) || 'Menu',
+                name: item.name,
+                description: item.description,
+                price: item.price,
+                halfPrice,
+                dietaryType: item.dietaryType,
+                isAvailable: item.isAvailable,
+                prepTimeMins: item.prepTimeMins,
+                imageUrl: item.imageUrl,
+              };
+            }),
+            todaySales: overview.kpis.todaySales,
+            lastSyncedBy: session.profile.fullName,
+          });
+        } catch {
+          // Non-blocking background cloud backup
+        }
+      })();
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [
+    authReady,
+    firebaseUser,
+    overview,
+    restaurant.id,
+    restaurant.slug,
+    restaurant.name,
+    restaurant.restaurantType,
+    restaurant.currency,
+    restaurant.accountStatus,
+    restaurant.mobile,
+    restaurant.address,
+    restaurant.gstin,
+    restaurant.openingHours,
+    restaurant.description,
+    session.profile.fullName,
+    session.profile.email,
+  ]);
 
   const handleSwitchBranch = async (branchId: string) => {
     if (switchingBranch || branchId === restaurant.id) return;
@@ -504,6 +671,7 @@ export function OwnerStaffWorkspace({
                       <div key={n} className="h-28 bg-white border border-[#E5E2DC] rounded-xl animate-pulse" />
                     ))}
                   </div>
+                    <div className="h-56 bg-white border border-[#E5E2DC] rounded-xl animate-pulse" />
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                     <div className="lg:col-span-8 h-72 bg-white border border-[#E5E2DC] rounded-xl animate-pulse" />
                     <div className="lg:col-span-4 h-72 bg-white border border-[#E5E2DC] rounded-xl animate-pulse" />
@@ -543,6 +711,28 @@ export function OwnerStaffWorkspace({
                       </div>
                     ))}
                   </div>
+
+                  <LiveTableStatusGrid
+                    tables={overview.tables || []}
+                    currency={restaurant.currency}
+                    canManage={hasPerm('tables.manage')}
+                    canOpenKitchen={
+                      hasPerm('orders.view') &&
+                      !(overview.stations && !overview.stations.kitchenEnabled)
+                    }
+                    canOpenBillCounter={
+                      (hasPerm('bills.generate') || hasPerm('payments.accept')) &&
+                      !(overview.stations && !overview.stations.billCounterEnabled)
+                    }
+                    onStatusUpdated={loadDashboard}
+                    onNotify={showNotice}
+                    onOpenKitchen={() => setTab('kds')}
+                    onOpenBillCounter={() => setTab('pos')}
+                    onOpenTables={() => setTab('tables')}
+                    onOpenTableMenu={(tablePath) => {
+                      if (tablePath) onNavigate(tablePath);
+                    }}
+                  />
 
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                     <div className="lg:col-span-8 bg-white border border-[#E5E2DC] rounded-xl p-4 sm:p-5 min-w-0">
@@ -604,6 +794,7 @@ export function OwnerStaffWorkspace({
               restaurantName={restaurant.name}
               currency={restaurant.currency}
               canManage={hasPerm('tables.manage')}
+              refreshSignal={refreshSignal}
               onNotify={showNotice}
               onNavigate={onNavigate}
             />

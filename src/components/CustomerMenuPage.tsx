@@ -8,17 +8,17 @@ import {
   Plus,
   Receipt,
   Search,
+  ShieldAlert,
   ShoppingBag,
   Star,
   Utensils,
+  UtensilsCrossed,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch } from '../lib/api';
 import { formatMoney } from '../lib/exporters';
-import { subscribeToFirestoreLiveOrders } from '../lib/firebase';
 import type { Bill, MenuCategory, MenuItem, Order, PaymentMethod } from '../types/saas';
-import { useFirebase } from './FirebaseProvider';
 import { ModalShell } from './ui/DialogShell';
 
 interface PublicMenuResponse {
@@ -80,13 +80,24 @@ interface CartEntry {
 interface CustomerMenuPageProps {
   slug: string;
   tableNumber: string;
+  tableKey: string;
+  invalidUrlReason?: string | null;
   onNavigate: (path: string) => void;
+  onBack?: () => void;
 }
 
-export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenuPageProps) {
+export function CustomerMenuPage({
+  slug,
+  tableNumber,
+  tableKey,
+  invalidUrlReason = null,
+  onNavigate,
+  onBack,
+}: CustomerMenuPageProps) {
   const [data, setData] = useState<PublicMenuResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(invalidUrlReason);
+  const [loading, setLoading] = useState(!invalidUrlReason);
+  const [splashActive, setSplashActive] = useState(!invalidUrlReason);
 
   const [activeCategory, setActiveCategory] = useState<string>('all');
   const [dietFilter, setDietFilter] = useState<'all' | 'veg' | 'non_veg'>('all');
@@ -126,48 +137,128 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
     };
   }, []);
 
-  const loadMenu = useCallback(async () => {
-    try {
-      const res = await apiFetch<PublicMenuResponse>(
-        `/api/public/menu/${encodeURIComponent(slug)}/${encodeURIComponent(tableNumber)}`,
-        { auth: false },
-      );
-      if (!res?.restaurant?.id || !res?.table?.id) {
-        throw new Error('Unable to load restaurant menu for this table.');
+  const hasLoadedRef = useRef(false);
+
+  const signedQuery = tableKey ? `?k=${encodeURIComponent(tableKey)}` : '';
+
+  const loadMenu = useCallback(
+    async (silent = false) => {
+      if (invalidUrlReason || !slug || !tableNumber || !tableKey) {
+        setError(
+          invalidUrlReason ||
+            'Invalid or modified table URL. Please scan the official QR code or tap the NFC tag on your table.',
+        );
+        setLoading(false);
+        setSplashActive(false);
+        return;
       }
-      setData(res);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'This table menu is currently unavailable.');
-    } finally {
+      try {
+        const res = await apiFetch<PublicMenuResponse>(
+          `/api/public/menu/${encodeURIComponent(slug)}/${encodeURIComponent(tableNumber)}${signedQuery}`,
+          { auth: false },
+        );
+        if (!res?.restaurant?.id || !res?.table?.id) {
+          throw new Error('Unable to load restaurant menu for this table.');
+        }
+        const normalizedRes: PublicMenuResponse = {
+          ...res,
+          categories: Array.isArray(res.categories) ? res.categories : [],
+          items: Array.isArray(res.items)
+            ? res.items.map((item) => ({
+                ...item,
+                variants: Array.isArray(item.variants) ? item.variants : [],
+                addons: Array.isArray(item.addons) ? item.addons : [],
+              }))
+            : [],
+          orders: Array.isArray(res.orders) ? res.orders : [],
+        };
+        hasLoadedRef.current = true;
+        setData(normalizedRes);
+        setError(null);
+      } catch (err) {
+        if (!silent && !hasLoadedRef.current) {
+          setError(err instanceof Error ? err.message : 'This table menu is currently unavailable.');
+          setSplashActive(false);
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [slug, tableNumber, tableKey, signedQuery, invalidUrlReason],
+  );
+
+  useEffect(() => {
+    hasLoadedRef.current = false;
+    if (invalidUrlReason || !tableKey) {
+      setError(
+        invalidUrlReason ||
+          'Invalid or modified table URL. Please scan the official QR code or tap the NFC tag on your table.',
+      );
       setLoading(false);
+      setSplashActive(false);
+      return;
     }
-  }, [slug, tableNumber]);
-
-  useEffect(() => {
-    void loadMenu();
-  }, [loadMenu]);
-
-  const { authReady, firebaseUser } = useFirebase();
-  const restaurantId = data?.restaurant?.id;
-  const firebaseUid = firebaseUser?.uid ?? null;
-
-  // Live order status refresh via Firebase Firestore snapshot + fallback polling
-  useEffect(() => {
-    if (!restaurantId) return;
-    const unsub = subscribeToFirestoreLiveOrders(restaurantId, authReady, firebaseUid, () => {
-      void loadMenu();
-    });
-    const timer = window.setInterval(() => void loadMenu(), 8000);
+    setError(null);
+    setLoading(true);
+    setSplashActive(true);
+    const splashTimer = window.setTimeout(() => {
+      setSplashActive(false);
+    }, 2000);
+    void loadMenu(false);
     return () => {
-      unsub();
+      window.clearTimeout(splashTimer);
+    };
+  }, [loadMenu, invalidUrlReason, tableKey]);
+
+  // Update browser tab title to the restaurant & table name while viewing the menu
+  useEffect(() => {
+    const prevTitle = document.title;
+    if (error) {
+      document.title = 'Invalid Table URL · Resturant - Hub';
+    } else if (data?.restaurant?.name) {
+      document.title = `${data.restaurant.name} · Table ${data.table?.tableNumber || tableNumber} Menu`;
+    } else {
+      document.title = `Table ${tableNumber || ''} Menu`.trim();
+    }
+    return () => {
+      document.title = prevTitle;
+    };
+  }, [data?.restaurant?.name, data?.table?.tableNumber, tableNumber, error]);
+
+  const restaurantId = data?.restaurant?.id;
+
+  // Live order & bill status updates via public table SSE + resilient fallback polling
+  useEffect(() => {
+    if (!restaurantId || !tableKey) return;
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource(
+        `/api/public/menu/${encodeURIComponent(slug)}/${encodeURIComponent(tableNumber)}/events${signedQuery}`,
+      );
+      const refreshSilent = () => {
+        void loadMenu(true);
+      };
+      es.addEventListener('order_created', refreshSilent);
+      es.addEventListener('order_updated', refreshSilent);
+      es.addEventListener('bill_updated', refreshSilent);
+      es.addEventListener('payment_received', refreshSilent);
+      es.addEventListener('table_updated', refreshSilent);
+    } catch {
+      // Fallback polling below handles environments without EventSource
+    }
+    const timer = window.setInterval(() => {
+      void loadMenu(true);
+    }, 6000);
+    return () => {
+      es?.close();
       window.clearInterval(timer);
     };
-  }, [restaurantId, authReady, firebaseUid, loadMenu]);
+  }, [restaurantId, slug, tableNumber, tableKey, signedQuery, loadMenu]);
 
   const getHalfFullVariants = (item: MenuItem) => {
-    const half = item.variants.find((v) => v.name.trim().toLowerCase() === 'half');
-    const full = item.variants.find((v) => v.name.trim().toLowerCase() === 'full');
+    const variants = Array.isArray(item.variants) ? item.variants : [];
+    const half = variants.find((v) => v.name.trim().toLowerCase() === 'half');
+    const full = variants.find((v) => v.name.trim().toLowerCase() === 'full');
     if (!half || !full) return null;
     return {
       half,
@@ -178,11 +269,12 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
   };
 
   const openCustomizer = (item: MenuItem, preferredVariantId?: string | null) => {
+    const variants = Array.isArray(item.variants) ? item.variants : [];
     setCustomItem(item);
     const defVar =
-      (preferredVariantId ? item.variants.find((v) => v.id === preferredVariantId) : null) ||
-      item.variants.find((v) => v.isDefault) ||
-      item.variants[0] ||
+      (preferredVariantId ? variants.find((v) => v.id === preferredVariantId) : null) ||
+      variants.find((v) => v.isDefault) ||
+      variants[0] ||
       null;
     setSelVariantId(defVar?.id || null);
     setSelAddonIds([]);
@@ -190,7 +282,7 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
   };
 
   const quickAddHalfOrFull = (item: MenuItem, variant: MenuItem['variants'][number], unitPrice: number) => {
-    if (item.addons.length > 0) {
+    if ((item.addons || []).length > 0) {
       openCustomizer(item, variant.id);
       return;
     }
@@ -220,15 +312,19 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
 
   const customItemUnitTotal = useMemo(() => {
     if (!customItem) return 0;
-    const variant = customItem.variants.find((v) => v.id === selVariantId) || null;
-    const addons = customItem.addons.filter((a) => selAddonIds.includes(a.id));
+    const variants = Array.isArray(customItem.variants) ? customItem.variants : [];
+    const addonsList = Array.isArray(customItem.addons) ? customItem.addons : [];
+    const variant = variants.find((v) => v.id === selVariantId) || null;
+    const addons = addonsList.filter((a) => selAddonIds.includes(a.id));
     return Math.max(0, customItem.price + (variant?.priceDelta || 0) + addons.reduce((s, a) => s + a.price, 0));
   }, [customItem, selVariantId, selAddonIds]);
 
   const addCustomizedToCart = () => {
     if (!customItem) return;
-    const variant = customItem.variants.find((v) => v.id === selVariantId) || null;
-    const addons = customItem.addons.filter((a) => selAddonIds.includes(a.id));
+    const variants = Array.isArray(customItem.variants) ? customItem.variants : [];
+    const addonsList = Array.isArray(customItem.addons) ? customItem.addons : [];
+    const variant = variants.find((v) => v.id === selVariantId) || null;
+    const addons = addonsList.filter((a) => selAddonIds.includes(a.id));
     const key = `${customItem.id}:${variant?.id || 'base'}:${[...selAddonIds].sort().join(',')}:${itemNote.trim()}`;
 
     setCart((prev) => {
@@ -267,12 +363,13 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
     if (cart.length === 0 || submitting) return;
     setSubmitting(true);
     try {
-      const { order } = await apiFetch<{ order: Order }>(
-        `/api/public/menu/${encodeURIComponent(slug)}/${encodeURIComponent(tableNumber)}/orders`,
+      const res = await apiFetch<{ order: Order }>(
+        `/api/public/menu/${encodeURIComponent(slug)}/${encodeURIComponent(tableNumber)}/orders${signedQuery}`,
         {
           method: 'POST',
           auth: false,
           body: {
+            tableKey,
             specialInstructions: orderSpecialNote.trim(),
             items: cart.map((c) => ({
               menuItemId: c.menuItem.id,
@@ -284,11 +381,26 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
           },
         },
       );
+      const placedOrder = res?.order;
       setCart([]);
       setOrderSpecialNote('');
+      if (placedOrder) {
+        setData((prev) => {
+          if (!prev) return prev;
+          const nextOrders = [
+            placedOrder,
+            ...(prev.orders || []).filter((o) => o.id !== placedOrder.id),
+          ];
+          return {
+            ...prev,
+            table: { ...prev.table, status: 'order_pending' },
+            orders: nextOrders,
+          };
+        });
+      }
       setDrawer('orders');
-      showBanner(`Order ${order.orderNumber} sent to the kitchen.`);
-      await loadMenu();
+      showBanner(`Order ${placedOrder?.orderNumber || ''} sent to the kitchen.`.trim());
+      void loadMenu(true);
     } catch (err) {
       showBanner(err instanceof Error ? err.message : 'Unable to submit order.');
     } finally {
@@ -301,8 +413,12 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
     setCallingWaiter(true);
     try {
       const res = await apiFetch<{ message: string }>(
-        `/api/public/menu/${encodeURIComponent(slug)}/${encodeURIComponent(tableNumber)}/assist`,
-        { method: 'POST', auth: false, body: { note: 'Guest tapped Call Waiter from digital menu.' } },
+        `/api/public/menu/${encodeURIComponent(slug)}/${encodeURIComponent(tableNumber)}/assist${signedQuery}`,
+        {
+          method: 'POST',
+          auth: false,
+          body: { tableKey, note: 'Guest tapped Call Waiter from digital menu.' },
+        },
       );
       showBanner(res.message);
     } catch (err) {
@@ -317,8 +433,12 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
     setSendingFeedback(true);
     try {
       await apiFetch(
-        `/api/public/menu/${encodeURIComponent(slug)}/${encodeURIComponent(tableNumber)}/feedback`,
-        { method: 'POST', auth: false, body: { rating, comment: feedbackComment.trim() } },
+        `/api/public/menu/${encodeURIComponent(slug)}/${encodeURIComponent(tableNumber)}/feedback${signedQuery}`,
+        {
+          method: 'POST',
+          auth: false,
+          body: { tableKey, rating, comment: feedbackComment.trim() },
+        },
       );
       setFeedbackSent(true);
       showBanner('Thank you for your feedback.');
@@ -329,42 +449,74 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
     }
   };
 
-  if (loading) {
+  if (!error && (loading || splashActive)) {
+    const displayRestName = data?.restaurant?.name || slug.replace(/-/g, ' ');
+    const displayTable = data?.table?.tableNumber || tableNumber;
     return (
-      <div className="min-h-screen bg-[#F8F7F5] p-4 sm:p-6 max-w-5xl mx-auto space-y-4">
-        <div className="h-44 bg-stone-200 rounded-xl animate-pulse" />
-        <div className="h-12 bg-white border border-[#E5E2DC] rounded-xl animate-pulse" />
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {[1, 2, 3, 4].map((n) => (
-            <div key={n} className="h-32 bg-white border border-[#E5E2DC] rounded-xl animate-pulse" />
-          ))}
+      <div className="min-h-screen bg-[#F8F7F5] flex items-center justify-center p-6">
+        <div className="w-full max-w-xs bg-white border border-[#E5E2DC] rounded-2xl p-6 text-center space-y-5 shadow-xs tp-dialog">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-[#15803D] text-white flex items-center justify-center shadow-sm">
+            <UtensilsCrossed className="w-7 h-7" strokeWidth={1.75} />
+          </div>
+          <div className="space-y-1 min-w-0">
+            <p className="text-[11px] font-mono font-semibold uppercase tracking-wider text-[#15803D]">
+              Table {displayTable}
+            </p>
+            <h1 className="text-lg font-display font-bold text-stone-900 capitalize break-words leading-snug">
+              {displayRestName}
+            </h1>
+            <p className="text-xs text-stone-500">Opening fresh digital menu...</p>
+          </div>
+          <div className="w-full h-1.5 bg-[#EAE7E1] rounded-full overflow-hidden">
+            <div className="h-full bg-[#15803D] rounded-full tp-splash-bar" />
+          </div>
         </div>
       </div>
     );
   }
 
   if (error || !data?.restaurant || !data?.table) {
+    const isTamperError =
+      Boolean(invalidUrlReason) ||
+      /invalid or modified|manual edits|security token/i.test(error || '');
     return (
       <div className="min-h-screen bg-[#F8F7F5] flex items-center justify-center p-4 sm:p-6">
         <div className="max-w-md w-full bg-white border border-[#E5E2DC] rounded-xl p-6 text-center space-y-4">
-          <h1 className="text-lg font-display font-bold text-stone-900">Table Menu Unavailable</h1>
-          <p className="text-sm text-stone-600 leading-relaxed">
-            {error || 'Please scan the table stand again or ask your server for help.'}
-          </p>
+          <div className="w-12 h-12 mx-auto rounded-xl bg-red-50 border border-red-200 text-red-700 flex items-center justify-center">
+            <ShieldAlert className="w-6 h-6" strokeWidth={1.75} />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-lg font-display font-bold text-stone-900">
+              {isTamperError ? 'Invalid or Modified Table URL' : 'Table Menu Unavailable'}
+            </h1>
+            <p className="text-sm text-stone-600 leading-relaxed">
+              {error || 'Please scan the table stand again or ask your server for help.'}
+            </p>
+          </div>
+          {isTamperError && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-left text-xs text-amber-900 leading-relaxed">
+              Every table URL is cryptographically verified. Editing the restaurant code, table number,
+              or security key in the address bar blocks access. Please scan the table QR code or tap
+              the NFC stand again.
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            {!invalidUrlReason && (
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setLoading(true);
+                  void loadMenu(false);
+                }}
+                className="h-10 px-4 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg cursor-pointer"
+              >
+                Try Again
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => {
-                setLoading(true);
-                void loadMenu();
-              }}
-              className="h-10 px-4 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg cursor-pointer"
-            >
-              Try Again
-            </button>
-            <button
-              type="button"
-              onClick={() => onNavigate('/')}
+              onClick={() => (onBack ? onBack() : onNavigate('/'))}
               className="h-10 px-4 text-xs font-semibold text-stone-900 border border-stone-300 bg-white hover:bg-stone-50 rounded-lg cursor-pointer"
             >
               Return Home
@@ -394,7 +546,9 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
       (dietFilter === 'veg' ? item.dietaryType === 'veg' : item.dietaryType !== 'veg');
     const q = search.trim().toLowerCase();
     const matchSearch =
-      !q || item.name.toLowerCase().includes(q) || item.description.toLowerCase().includes(q);
+      !q ||
+      (item.name || '').toLowerCase().includes(q) ||
+      (item.description || '').toLowerCase().includes(q);
     return matchCat && matchDiet && matchSearch;
   });
 
@@ -407,9 +561,9 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <button
             type="button"
-            onClick={() => onNavigate('/')}
+            onClick={() => (onBack ? onBack() : onNavigate('/'))}
             className="w-9 h-9 -ml-1 inline-flex items-center justify-center text-stone-600 hover:text-stone-900 hover:bg-stone-100 rounded-lg cursor-pointer shrink-0"
-            aria-label="Back to home"
+            aria-label="Go back"
           >
             <ArrowLeft className="w-4 h-4" strokeWidth={1.75} />
           </button>
@@ -502,10 +656,17 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
               </p>
               <p className="text-stone-600 mt-0.5 break-words">
                 Latest:{' '}
-                <span className="font-mono font-semibold text-[#15803D] uppercase">{orders[0].status}</span> ·
-                Running Est:{' '}
+                <span className="font-mono font-semibold text-[#15803D] uppercase">
+                  {orders[0]?.status || 'new'}
+                </span>{' '}
+                · Running Est:{' '}
                 <span className="font-mono font-semibold tabular-nums text-stone-900">
-                  {formatMoney(bill?.grandTotal ?? runningBillPreview?.grandTotal ?? 0, restaurant.currency)}
+                  {formatMoney(
+                    bill?.grandTotal ??
+                      runningBillPreview?.grandTotal ??
+                      orders.reduce((s, o) => s + (o.subtotal || 0), 0),
+                    restaurant.currency,
+                  )}
                 </span>
               </p>
             </div>
@@ -777,10 +938,10 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
                 />
               </div>
             )}
-            {customItem.variants.length > 0 && (
+            {(customItem.variants || []).length > 0 && (
               <div className="space-y-2">
                 <p className="text-xs font-semibold text-stone-900">Size / Portion</p>
-                {customItem.variants.map((v) => (
+                {(customItem.variants || []).map((v) => (
                   <label
                     key={v.id}
                     className={`flex items-center justify-between p-3 rounded-lg border text-xs cursor-pointer ${
@@ -807,10 +968,10 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
               </div>
             )}
 
-            {customItem.addons.length > 0 && (
+            {(customItem.addons || []).length > 0 && (
               <div className="space-y-2">
                 <p className="text-xs font-semibold text-stone-900">Optional Add-ons</p>
-                {customItem.addons.map((a) => {
+                {(customItem.addons || []).map((a) => {
                   const checked = selAddonIds.includes(a.id);
                   return (
                     <label
@@ -996,7 +1157,7 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
                       </span>
                     </div>
                     <ul className="space-y-1.5 text-xs text-stone-700">
-                      {ord.items.map((it) => (
+                      {(ord.items || []).map((it) => (
                         <li key={it.id} className="flex justify-between gap-2">
                           <span className="min-w-0 break-words">
                             {it.quantity}x {it.itemName} {it.variantName ? `(${it.variantName})` : ''}
@@ -1025,7 +1186,7 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
                     <div className="flex justify-between">
                       <span className="font-sans text-stone-600">Subtotal</span>
                       <span className="text-stone-900">
-                        {formatMoney(bill?.subtotal ?? runningBillPreview!.subtotal, restaurant.currency)}
+                        {formatMoney(bill?.subtotal ?? runningBillPreview?.subtotal ?? 0, restaurant.currency)}
                       </span>
                     </div>
                     <div className="flex justify-between">
@@ -1034,14 +1195,14 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
                         {(data.taxSummary?.cgstPercent ?? 2.5) + (data.taxSummary?.sgstPercent ?? 2.5)}%)
                       </span>
                       <span className="text-stone-900">
-                        {formatMoney(bill?.taxAmount ?? runningBillPreview!.taxAmount, restaurant.currency)}
+                        {formatMoney(bill?.taxAmount ?? runningBillPreview?.taxAmount ?? 0, restaurant.currency)}
                       </span>
                     </div>
                     <div className="flex justify-between">
                       <span className="font-sans text-stone-600">Service Charge</span>
                       <span className="text-stone-900">
                         {formatMoney(
-                          bill?.serviceChargeAmount ?? runningBillPreview!.serviceChargeAmount,
+                          bill?.serviceChargeAmount ?? runningBillPreview?.serviceChargeAmount ?? 0,
                           restaurant.currency,
                         )}
                       </span>
@@ -1049,7 +1210,7 @@ export function CustomerMenuPage({ slug, tableNumber, onNavigate }: CustomerMenu
                     <div className="pt-2.5 border-t border-[#E5E2DC] flex justify-between text-sm font-bold text-stone-900">
                       <span className="font-sans">Total Payable</span>
                       <span>
-                        {formatMoney(bill?.grandTotal ?? runningBillPreview!.grandTotal, restaurant.currency)}
+                        {formatMoney(bill?.grandTotal ?? runningBillPreview?.grandTotal ?? 0, restaurant.currency)}
                       </span>
                     </div>
                   </div>

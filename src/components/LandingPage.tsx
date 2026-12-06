@@ -85,7 +85,7 @@ export function LandingPage({ onNavigate, onSelectPlanForRegister }: LandingPage
             onClick={() => onNavigate('/')}
             className="text-base font-display font-bold tracking-tight text-stone-900 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            TablePulse
+            Resturant - Hub
           </button>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-stone-600" aria-label="Primary">
@@ -214,7 +214,7 @@ export function LandingPage({ onNavigate, onSelectPlanForRegister }: LandingPage
                 ) : (
                   <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-stone-400 p-6">
                     <UtensilsCrossed className="w-8 h-8" strokeWidth={1.5} />
-                    <span className="text-xs font-medium text-stone-300">TablePulse Dining Floor</span>
+                    <span className="text-xs font-medium text-stone-300">Resturant - Hub Dining Floor</span>
                   </div>
                 )}
               </div>
@@ -323,7 +323,7 @@ export function LandingPage({ onNavigate, onSelectPlanForRegister }: LandingPage
       {/* Quiet Single-Line Footer */}
       <footer className="border-t border-[#E5E2DC] bg-white">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between gap-4 text-xs text-stone-500">
-          <span>© {new Date().getFullYear()} TablePulse</span>
+          <span>© {new Date().getFullYear()} Resturant - Hub</span>
           <button
             type="button"
             onClick={() => onNavigate('/auth')}

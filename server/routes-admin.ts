@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { Express, NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
-import { verifyAuthToken } from './security.js';
+import { buildSignedTablePath, hashPassword, verifyAuthToken } from './security.js';
 import { broadcastRestaurantEvent } from './events.js';
 import { extractBearerToken } from './routes-public-auth.js';
 import { ensureRestaurantStationConfig } from './stations-helper.js';
@@ -60,6 +60,10 @@ export function registerAdminRoutes(app: Express): void {
         ownerEmail: owner?.email || r.email,
         ownerMobile: owner?.mobile || r.mobile,
         accountStatus: r.accountStatus,
+        allowRestaurantTableControl: Boolean(r.allowRestaurantTableControl),
+        subscriptionRequired: r.subscriptionRequired !== false,
+        kitchenSmsEnabled: r.kitchenSmsEnabled !== false,
+        kitchenAlertPhone: r.kitchenAlertPhone || r.mobile || '',
         createdAt: r.createdAt,
         tablesCount: activeTables.length,
         activeNfcCount,
@@ -85,19 +89,105 @@ export function registerAdminRoutes(app: Express): void {
     const totalActiveTables = enrichedRestaurants.reduce((sum, r) => sum + r.tablesCount, 0);
     const totalActiveNfcTags = enrichedRestaurants.reduce((sum, r) => sum + r.activeNfcCount, 0);
 
-    // Monthly revenue trend from subscription payments
-    const monthlyMap = new Map<string, number>();
-    for (const pay of state.subscriptionPayments.filter((p) => p.status === 'verified')) {
+    // Continuous 6-month revenue trend from verified subscription payments
+    const monthlyMap = new Map<string, { revenue: number; paymentsCount: number }>();
+    const verifiedPayments = state.subscriptionPayments.filter((p) => p.status === 'verified');
+    for (const pay of verifiedPayments) {
       const month = pay.createdAt.slice(0, 7);
-      monthlyMap.set(month, (monthlyMap.get(month) || 0) + pay.amount);
+      const prev = monthlyMap.get(month) || { revenue: 0, paymentsCount: 0 };
+      monthlyMap.set(month, {
+        revenue: prev.revenue + pay.amount,
+        paymentsCount: prev.paymentsCount + 1,
+      });
     }
-    const revenueSeries = Array.from(monthlyMap.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([month, revenue]) => ({ month, revenue }));
+
+    const nowDate = new Date();
+    let anchorYear = nowDate.getUTCFullYear();
+    let anchorMonth = nowDate.getUTCMonth(); // 0-11
+    const sortedPaymentMonths = Array.from(monthlyMap.keys()).sort();
+    const latestPayMonth = sortedPaymentMonths[sortedPaymentMonths.length - 1];
+    if (latestPayMonth && /^\d{4}-\d{2}$/.test(latestPayMonth)) {
+      const [py, pm] = latestPayMonth.split('-').map(Number);
+      if (py > anchorYear || (py === anchorYear && pm - 1 > anchorMonth)) {
+        anchorYear = py;
+        anchorMonth = pm - 1;
+      }
+    }
+
+    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const revenueSeries: Array<{
+      month: string;
+      label: string;
+      revenue: number;
+      paymentsCount: number;
+    }> = [];
+    for (let offset = 5; offset >= 0; offset -= 1) {
+      const d = new Date(Date.UTC(anchorYear, anchorMonth - offset, 1));
+      const y = d.getUTCFullYear();
+      const m = d.getUTCMonth();
+      const key = `${y}-${String(m + 1).padStart(2, '0')}`;
+      const entry = monthlyMap.get(key) || { revenue: 0, paymentsCount: 0 };
+      revenueSeries.push({
+        month: key,
+        label: `${monthNames[m]} '${String(y).slice(-2)}`,
+        revenue: Math.round(entry.revenue * 100) / 100,
+        paymentsCount: entry.paymentsCount,
+      });
+    }
+
+    const enrichedUsers = state.profiles
+      .map((p) => {
+        const ownedRestaurants = state.restaurants
+          .filter((r) => r.ownerProfileId === p.id)
+          .map((r) => ({
+            id: r.id,
+            name: r.name,
+            slug: r.slug,
+            roleLabel: 'Owner',
+          }));
+        const staffMemberships = state.restaurantMembers
+          .filter((m) => m.profileId === p.id)
+          .map((m) => {
+            const rest = state.restaurants.find((r) => r.id === m.restaurantId);
+            const role = state.roles.find((rl) => rl.id === m.roleId);
+            return rest
+              ? {
+                  id: rest.id,
+                  name: rest.name,
+                  slug: rest.slug,
+                  roleLabel: role?.name || 'Staff',
+                }
+              : null;
+          })
+          .filter((item): item is NonNullable<typeof item> => Boolean(item));
+
+        const linkedRestaurants = [...ownedRestaurants, ...staffMemberships];
+        const roleLabel =
+          p.globalRole === 'super_admin'
+            ? 'Super Admin'
+            : p.globalRole === 'owner'
+              ? 'Restaurant Owner'
+              : staffMemberships[0]?.roleLabel || 'Staff';
+
+        return {
+          id: p.id,
+          fullName: p.fullName,
+          email: p.email,
+          mobile: p.mobile,
+          globalRole: p.globalRole,
+          roleLabel,
+          isActive: p.isActive,
+          hasPassword: Boolean(p.passwordHash),
+          createdAt: p.createdAt,
+          restaurants: linkedRestaurants,
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
     res.json({
       metrics: {
         totalRestaurants: state.restaurants.length,
+        totalUsers: enrichedUsers.length,
         activeSubscriptions: activeSubs,
         expiredSubscriptions: expiredSubs,
         totalRevenue,
@@ -106,12 +196,96 @@ export function registerAdminRoutes(app: Express): void {
         openSupportTickets: state.supportTickets.filter((t) => t.status !== 'resolved').length,
       },
       restaurants: enrichedRestaurants,
+      users: enrichedUsers,
       plans: state.subscriptionPlans,
       payments: state.subscriptionPayments,
       supportTickets: state.supportTickets,
       auditLogs: state.auditLogs.slice(0, 100),
       platformSettings: state.platformSettings,
       revenueSeries,
+    });
+  });
+
+  // Activate or deactivate a non-super-admin user profile
+  app.patch('/api/admin/users/:id/status', requireSuperAdmin, (req: AdminRequest, res: Response) => {
+    const isActive = req.body?.isActive;
+    if (typeof isActive !== 'boolean') {
+      res.status(400).json({ error: 'Specify isActive as true or false.' });
+      return;
+    }
+    const state = db.get();
+    const target = state.profiles.find((p) => p.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+    if (target.globalRole === 'super_admin') {
+      res.status(403).json({ error: 'Super Admin account cannot be deactivated.' });
+      return;
+    }
+    target.isActive = isActive;
+    db.addAudit(
+      null,
+      req.adminProfile!.fullName,
+      isActive ? 'USER_ACTIVATED' : 'USER_DEACTIVATED',
+      'profile',
+      target.id,
+      { email: target.email, fullName: target.fullName, globalRole: target.globalRole },
+    );
+    db.save();
+    res.json({ ok: true, id: target.id, isActive: target.isActive });
+  });
+
+  // Super Admin ON/OFF controls per restaurant: Table & URL self-control + Subscription enforcement
+  app.patch('/api/admin/restaurants/:id/controls', requireSuperAdmin, (req: AdminRequest, res: Response) => {
+    const schema = z.object({
+      allowRestaurantTableControl: z.boolean().optional(),
+      subscriptionRequired: z.boolean().optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid control settings.' });
+      return;
+    }
+
+    const state = db.get();
+    const rest = state.restaurants.find((r) => r.id === req.params.id);
+    if (!rest) {
+      res.status(404).json({ error: 'Restaurant not found.' });
+      return;
+    }
+
+    if (typeof parsed.data.allowRestaurantTableControl === 'boolean') {
+      rest.allowRestaurantTableControl = parsed.data.allowRestaurantTableControl;
+    }
+    if (typeof parsed.data.subscriptionRequired === 'boolean') {
+      rest.subscriptionRequired = parsed.data.subscriptionRequired;
+    }
+
+    db.addAudit(
+      rest.id,
+      req.adminProfile!.fullName,
+      'ADMIN_RESTAURANT_CONTROLS_UPDATED',
+      'restaurant',
+      rest.id,
+      {
+        restaurantName: rest.name,
+        allowRestaurantTableControl: Boolean(rest.allowRestaurantTableControl),
+        subscriptionRequired: rest.subscriptionRequired !== false,
+      },
+    );
+    db.save();
+    broadcastRestaurantEvent(rest.id, 'table_updated', {
+      allowRestaurantTableControl: Boolean(rest.allowRestaurantTableControl),
+      subscriptionRequired: rest.subscriptionRequired !== false,
+    });
+    res.json({
+      restaurant: {
+        ...rest,
+        allowRestaurantTableControl: Boolean(rest.allowRestaurantTableControl),
+        subscriptionRequired: rest.subscriptionRequired !== false,
+      },
+      subscription: db.evaluateSubscription(rest.id),
     });
   });
 
@@ -133,28 +307,63 @@ export function registerAdminRoutes(app: Express): void {
           email: ownerProfile.email,
           mobile: ownerProfile.mobile,
           isActive: ownerProfile.isActive,
+          hasPassword: Boolean(ownerProfile.passwordHash),
           createdAt: ownerProfile.createdAt,
         }
       : null;
 
     const subscription = db.evaluateSubscription(rid);
 
+    let provisionedAnyTag = false;
     const tables = state.restaurantTables
       .filter((t) => t.restaurantId === rid && t.isActive)
       .sort((a, b) => a.tableNumber.localeCompare(b.tableNumber, undefined, { numeric: true }))
       .map((t) => {
-        const activeNfcTag =
-          state.nfcTags.find((n) => n.restaurantId === rid && n.tableId === t.id && n.isActive) || null;
+        const tableTags = state.nfcTags.filter((n) => n.restaurantId === rid && n.tableId === t.id);
+        let activeNfcTag = tableTags.find((n) => n.isActive) || null;
+        if (!activeNfcTag && tableTags.length === 0) {
+          const tagUid = `NFC-${rest.slug.slice(0, 4).toUpperCase()}-${t.tableNumber}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+          activeNfcTag = {
+            id: crypto.randomUUID(),
+            restaurantId: rid,
+            tableId: t.id,
+            tagUid,
+            nfcUrl: buildSignedTablePath({
+              restaurantId: rid,
+              slug: rest.slug,
+              tableId: t.id,
+              tableNumber: t.tableNumber,
+              tagUid,
+            }),
+            isActive: true,
+            deactivatedAt: null,
+            createdAt: new Date().toISOString(),
+          };
+          state.nfcTags.push(activeNfcTag);
+          provisionedAnyTag = true;
+        }
+        const signedPath = activeNfcTag
+          ? buildSignedTablePath({
+              restaurantId: rid,
+              slug: rest.slug,
+              tableId: t.id,
+              tableNumber: t.tableNumber,
+              tagUid: activeNfcTag.tagUid,
+            })
+          : '';
         return {
           id: t.id,
           tableNumber: t.tableNumber,
           label: t.label,
           capacity: t.capacity,
           status: t.status,
-          tablePath: `/r/${rest.slug}/t/${t.tableNumber}`,
-          activeNfcTag,
+          tablePath: signedPath,
+          activeNfcTag: activeNfcTag ? { ...activeNfcTag, nfcUrl: signedPath } : null,
         };
       });
+    if (provisionedAnyTag) {
+      db.save();
+    }
 
     const stations = ensureRestaurantStationConfig(rest);
 
@@ -165,6 +374,44 @@ export function registerAdminRoutes(app: Express): void {
       stations,
       tables,
     });
+  });
+
+  // Super Admin sets or resets the restaurant owner's login password
+  app.post('/api/admin/restaurants/:id/owner-password', requireSuperAdmin, (req: AdminRequest, res: Response) => {
+    const schema = z.object({
+      newPassword: z.string().min(6, 'Password must be at least 6 characters.').max(100),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Enter a password of at least 6 characters.' });
+      return;
+    }
+
+    const state = db.get();
+    const rest = state.restaurants.find((r) => r.id === req.params.id);
+    if (!rest) {
+      res.status(404).json({ error: 'Restaurant not found.' });
+      return;
+    }
+    const ownerProfile = state.profiles.find((p) => p.id === rest.ownerProfileId);
+    if (!ownerProfile) {
+      res.status(404).json({ error: 'Owner account not found for this restaurant.' });
+      return;
+    }
+
+    ownerProfile.passwordHash = hashPassword(parsed.data.newPassword);
+    ownerProfile.isActive = true;
+
+    db.addAudit(
+      rest.id,
+      req.adminProfile!.fullName,
+      'ADMIN_OWNER_PASSWORD_RESET',
+      'profile',
+      ownerProfile.id,
+      { restaurantName: rest.name, ownerEmail: ownerProfile.email },
+    );
+    db.save();
+    res.json({ ok: true, ownerEmail: ownerProfile.email, hasPassword: true });
   });
 
   // Admin enables or disables connected Kitchen & Bill Counter modules for a restaurant
@@ -247,12 +494,20 @@ export function registerAdminRoutes(app: Express): void {
         tag.isActive = false;
         tag.deactivatedAt = now;
       }
+      const tagUid = `NFC-${rest.slug.slice(0, 4).toUpperCase()}-${table.tableNumber}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      const signedPath = buildSignedTablePath({
+        restaurantId: rest.id,
+        slug: rest.slug,
+        tableId: table.id,
+        tableNumber: table.tableNumber,
+        tagUid,
+      });
       activeNfcTag = {
         id: crypto.randomUUID(),
         restaurantId: rest.id,
         tableId: table.id,
-        tagUid: `NFC-${rest.slug.slice(0, 4).toUpperCase()}-${table.tableNumber}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
-        nfcUrl: `/r/${rest.slug}/t/${table.tableNumber}`,
+        tagUid,
+        nfcUrl: signedPath,
         isActive: true,
         deactivatedAt: null,
         createdAt: now,
@@ -270,7 +525,16 @@ export function registerAdminRoutes(app: Express): void {
     );
     db.save();
     broadcastRestaurantEvent(rest.id, 'table_updated', { tableId: table.id });
-    res.json({ activeNfcTag });
+    const tablePath = activeNfcTag
+      ? buildSignedTablePath({
+          restaurantId: rest.id,
+          slug: rest.slug,
+          tableId: table.id,
+          tableNumber: table.tableNumber,
+          tagUid: activeNfcTag.tagUid,
+        })
+      : '';
+    res.json({ activeNfcTag, tablePath });
   });
 
   // Activate / suspend / deactivate a restaurant account
@@ -335,12 +599,19 @@ export function registerAdminRoutes(app: Express): void {
       const activeTag = state.nfcTags.find((n) => n.restaurantId === rest.id && n.tableId === tbl.id && n.isActive);
       if (shouldBeActive) {
         if (!activeTag) {
+          const tagUid = `TBL-${rest.slug.slice(0, 4).toUpperCase()}-${tbl.tableNumber}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
           state.nfcTags.push({
             id: crypto.randomUUID(),
             restaurantId: rest.id,
             tableId: tbl.id,
-            tagUid: `TBL-${rest.slug.slice(0, 4).toUpperCase()}-${tbl.tableNumber}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
-            nfcUrl: `/r/${rest.slug}/t/${tbl.tableNumber}`,
+            tagUid,
+            nfcUrl: buildSignedTablePath({
+              restaurantId: rest.id,
+              slug: rest.slug,
+              tableId: tbl.id,
+              tableNumber: tbl.tableNumber,
+              tagUid,
+            }),
             isActive: true,
             deactivatedAt: null,
             createdAt: now,
@@ -376,12 +647,19 @@ export function registerAdminRoutes(app: Express): void {
         mergedIntoTableId: null,
         isActive: true,
       });
+      const tagUid = `TBL-${rest.slug.slice(0, 4).toUpperCase()}-${candidate}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
       state.nfcTags.push({
         id: crypto.randomUUID(),
         restaurantId: rest.id,
         tableId,
-        tagUid: `TBL-${rest.slug.slice(0, 4).toUpperCase()}-${candidate}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
-        nfcUrl: `/r/${rest.slug}/t/${candidate}`,
+        tagUid,
+        nfcUrl: buildSignedTablePath({
+          restaurantId: rest.id,
+          slug: rest.slug,
+          tableId,
+          tableNumber: candidate,
+          tagUid,
+        }),
         isActive: true,
         deactivatedAt: null,
         createdAt: now,

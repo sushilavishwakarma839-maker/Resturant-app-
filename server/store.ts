@@ -5,6 +5,7 @@ import type {
   AuditLog,
   Bill,
   Discount,
+  KitchenAlertLog,
   MenuAddon,
   MenuCategory,
   MenuItem,
@@ -32,6 +33,19 @@ export interface StoredProfile extends Profile {
   passwordHash: string;
 }
 
+export interface PushSubscriptionRecord {
+  id: string;
+  restaurantId: string;
+  profileId: string;
+  deviceLabel: string;
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  createdAt: string;
+}
+
 export interface DatabaseState {
   profiles: StoredProfile[];
   restaurants: Restaurant[];
@@ -54,10 +68,13 @@ export interface DatabaseState {
   auditLogs: AuditLog[];
   supportTickets: SupportTicket[];
   platformSettings: PlatformSettings;
+  pushSubscriptions?: PushSubscriptionRecord[];
+  kitchenAlerts?: KitchenAlertLog[];
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DATA_FILE = path.join(DATA_DIR, 'tablepulse-db.json');
+const BACKUP_FILE = path.join(DATA_DIR, 'tablepulse-db.backup.json');
 
 export const ALL_PERMISSIONS: Permission[] = [
   { id: 'perm-1', key: 'menu.view', label: 'View Menu', module: 'Menu' },
@@ -989,7 +1006,7 @@ function buildInitialState(): DatabaseState {
   ];
 
   const platformSettings: PlatformSettings = {
-    platformName: 'TablePulse SaaS',
+    platformName: 'Resturant - Hub',
     defaultTrialDays: 14,
     defaultGraceDays: 5,
     supportEmail: 'rkg606008@gmail.com',
@@ -1020,6 +1037,8 @@ function buildInitialState(): DatabaseState {
     auditLogs,
     supportTickets,
     platformSettings,
+    pushSubscriptions: [],
+    kitchenAlerts: [],
   };
 }
 
@@ -1030,61 +1049,150 @@ class OperationalStore {
     this.state = this.load();
   }
 
+  private parseValidState(raw: string): DatabaseState | null {
+    const parsed = JSON.parse(raw) as DatabaseState;
+    if (
+      parsed &&
+      Array.isArray(parsed.restaurants) &&
+      Array.isArray(parsed.profiles) &&
+      Array.isArray(parsed.subscriptionPlans)
+    ) {
+      return parsed;
+    }
+    return null;
+  }
+
+  private normalizePlatformSettings(parsed: DatabaseState): boolean {
+    let dirty = false;
+    if (!parsed.platformSettings) {
+      parsed.platformSettings = {
+        platformName: 'Resturant - Hub',
+        defaultTrialDays: 14,
+        defaultGraceDays: 5,
+        supportEmail: 'rkg606008@gmail.com',
+        supportPhone: '8962941437',
+        allowSelfRegistration: true,
+        maintenanceMode: false,
+      };
+      dirty = true;
+    } else {
+      if (
+        !parsed.platformSettings.platformName ||
+        parsed.platformSettings.platformName === 'TablePulse SaaS' ||
+        parsed.platformSettings.platformName === 'TablePulse'
+      ) {
+        parsed.platformSettings.platformName = 'Resturant - Hub';
+        dirty = true;
+      }
+      if (
+        !parsed.platformSettings.supportEmail ||
+        parsed.platformSettings.supportEmail === 'support@tablepulse.app'
+      ) {
+        parsed.platformSettings.supportEmail = 'rkg606008@gmail.com';
+        dirty = true;
+      }
+      if (!parsed.platformSettings.supportPhone) {
+        parsed.platformSettings.supportPhone = '8962941437';
+        dirty = true;
+      }
+    }
+    if (!Array.isArray(parsed.pushSubscriptions)) {
+      parsed.pushSubscriptions = [];
+      dirty = true;
+    }
+    if (!Array.isArray(parsed.kitchenAlerts)) {
+      parsed.kitchenAlerts = [];
+      dirty = true;
+    }
+    return dirty;
+  }
+
   private load(): DatabaseState {
-    try {
-      if (fs.existsSync(DATA_FILE)) {
+    if (fs.existsSync(DATA_FILE)) {
+      try {
         const raw = fs.readFileSync(DATA_FILE, 'utf8');
-        const parsed = JSON.parse(raw) as DatabaseState;
-        if (parsed && Array.isArray(parsed.restaurants) && Array.isArray(parsed.subscriptionPlans)) {
-          let dirty = false;
-          if (!parsed.platformSettings) {
-            parsed.platformSettings = {
-              platformName: 'TablePulse SaaS',
-              defaultTrialDays: 14,
-              defaultGraceDays: 5,
-              supportEmail: 'rkg606008@gmail.com',
-              supportPhone: '8962941437',
-              allowSelfRegistration: true,
-              maintenanceMode: false,
-            };
-            dirty = true;
-          } else {
-            if (
-              !parsed.platformSettings.supportEmail ||
-              parsed.platformSettings.supportEmail === 'support@tablepulse.app'
-            ) {
-              parsed.platformSettings.supportEmail = 'rkg606008@gmail.com';
-              dirty = true;
-            }
-            if (!parsed.platformSettings.supportPhone) {
-              parsed.platformSettings.supportPhone = '8962941437';
-              dirty = true;
-            }
-          }
-          if (dirty) {
+        const parsed = this.parseValidState(raw);
+        if (parsed) {
+          if (this.normalizePlatformSettings(parsed)) {
             this.persist(parsed);
           }
           return parsed;
         }
+      } catch (err) {
+        console.error('Primary database file read/parse failed; attempting backup recovery:', err);
+        try {
+          const corruptCopy = path.join(DATA_DIR, `tablepulse-db.corrupt.${Date.now()}.json`);
+          fs.copyFileSync(DATA_FILE, corruptCopy);
+        } catch {
+          // ignore backup of corrupt file
+        }
       }
-    } catch {
-      // Fall back to fresh initialized state
     }
+
+    if (fs.existsSync(BACKUP_FILE)) {
+      try {
+        const rawBackup = fs.readFileSync(BACKUP_FILE, 'utf8');
+        const parsedBackup = this.parseValidState(rawBackup);
+        if (parsedBackup) {
+          this.normalizePlatformSettings(parsedBackup);
+          this.persist(parsedBackup);
+          return parsedBackup;
+        }
+      } catch (err) {
+        console.error('Backup database file read/parse failed:', err);
+      }
+    }
+
     const initial = buildInitialState();
     this.persist(initial);
     return initial;
   }
 
+  private writeAtomicFile(targetFile: string, serialized: string): void {
+    const tmp = `${targetFile}.${process.pid}.${Date.now()}.tmp`;
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(tmp, 'w');
+      fs.writeSync(fd, serialized, 0, 'utf8');
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = null;
+      try {
+        fs.renameSync(tmp, targetFile);
+      } catch {
+        fs.writeFileSync(targetFile, serialized, 'utf8');
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      }
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore close error
+        }
+      }
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+
   private persist(stateToSave: DatabaseState): void {
+    const serialized = JSON.stringify(stateToSave, null, 2);
     try {
       if (!fs.existsSync(DATA_DIR)) {
         fs.mkdirSync(DATA_DIR, { recursive: true });
       }
-      const tmp = `${DATA_FILE}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(stateToSave, null, 2), 'utf8');
-      fs.renameSync(tmp, DATA_FILE);
-    } catch {
-      // Keep running in-memory if filesystem is read-only
+      this.writeAtomicFile(DATA_FILE, serialized);
+      try {
+        this.writeAtomicFile(BACKUP_FILE, serialized);
+      } catch (backupErr) {
+        console.error('Warning: failed to update backup database file:', backupErr);
+      }
+    } catch (err) {
+      console.error('Failed to persist database state to disk:', err);
     }
   }
 
@@ -1140,15 +1248,36 @@ class OperationalStore {
   }
 
   public evaluateSubscription(restaurantId: string) {
+    const rest = this.state.restaurants.find((r) => r.id === restaurantId) || null;
+    const subscriptionExempt = rest?.subscriptionRequired === false;
     const sub = this.state.subscriptions.find((s) => s.restaurantId === restaurantId) || null;
-    if (!sub) return null;
+    if (!sub) {
+      if (subscriptionExempt) {
+        return {
+          id: `exempt-${restaurantId}`,
+          restaurantId,
+          planId: 'exempt',
+          status: 'active' as const,
+          startsAt: rest?.createdAt || new Date().toISOString(),
+          endsAt: new Date(Date.now() + 365 * 86400000).toISOString(),
+          graceUntil: null,
+          autoRenew: false,
+          createdAt: rest?.createdAt || new Date().toISOString(),
+          plan: null,
+          isUsable: true,
+          daysRemaining: 365,
+          subscriptionExempt: true,
+        };
+      }
+      return null;
+    }
     const plan = this.state.subscriptionPlans.find((p) => p.id === sub.planId) || null;
     const now = Date.now();
     const endsAtMs = new Date(sub.endsAt).getTime();
     const graceMs = sub.graceUntil ? new Date(sub.graceUntil).getTime() : 0;
 
     let effectiveStatus = sub.status;
-    if ((sub.status === 'active' || sub.status === 'trial') && now > endsAtMs) {
+    if (!subscriptionExempt && (sub.status === 'active' || sub.status === 'trial') && now > endsAtMs) {
       if (graceMs && now <= graceMs) {
         effectiveStatus = 'payment_pending';
       } else {
@@ -1157,6 +1286,7 @@ class OperationalStore {
     }
 
     const isUsable =
+      subscriptionExempt ||
       effectiveStatus === 'active' ||
       effectiveStatus === 'trial' ||
       (effectiveStatus === 'payment_pending' && graceMs >= now);
@@ -1164,10 +1294,11 @@ class OperationalStore {
     const daysRemaining = Math.ceil((endsAtMs - now) / 86400000);
     return {
       ...sub,
-      status: effectiveStatus,
+      status: subscriptionExempt ? ('active' as const) : effectiveStatus,
       plan,
       isUsable,
       daysRemaining,
+      subscriptionExempt,
     };
   }
 }

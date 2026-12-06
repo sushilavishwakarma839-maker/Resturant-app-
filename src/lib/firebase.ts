@@ -206,7 +206,7 @@ export async function syncUserProfileToFirestore(
   const uid = sanitizeId(user.uid);
   const publicPath = `users/${uid}`;
   const publicRef = doc(firestoreDb, 'users', uid);
-  const displayName = clampString(user.displayName || user.email?.split('@')[0], 100, 'TablePulse User');
+  const displayName = clampString(user.displayName || user.email?.split('@')[0], 100, 'Resturant - Hub User');
   const photoURL = clampString(user.photoURL, 500, '');
   const safeRestId = activeRestaurantId ? sanitizeId(activeRestaurantId, '') : '';
 
@@ -365,6 +365,348 @@ export async function loadMyCloudRestaurants(): Promise<CloudRestaurantRecord[]>
   }
 }
 
+export interface CloudTableInput {
+  tableId: string;
+  tableNumber: string;
+  label: string;
+  capacity: number;
+  isActive: boolean;
+}
+
+export interface CloudMenuItemInput {
+  itemId: string;
+  categoryName: string;
+  name: string;
+  description?: string;
+  price: number;
+  halfPrice?: number;
+  dietaryType: 'veg' | 'non_veg' | 'vegan' | 'egg';
+  isAvailable: boolean;
+  prepTimeMins: number;
+  imageUrl?: string;
+}
+
+export interface CloudRestaurantFullBundle {
+  restaurantId: string;
+  ownerUid: string;
+  slug: string;
+  name: string;
+  restaurantType: string;
+  currency: string;
+  accountStatus: 'active' | 'suspended' | 'deactivated';
+  ownerName: string;
+  ownerEmail: string;
+  mobile: string;
+  address: string;
+  gstin: string;
+  openingHours: string;
+  description: string;
+  tables: CloudTableInput[];
+  menuItems: CloudMenuItemInput[];
+}
+
+const syncedFingerprints = new Map<string, string>();
+
+export async function getFirebaseIdToken(forceRefresh = false): Promise<string | null> {
+  const user = firebaseAuth.currentUser;
+  if (!user || !user.emailVerified) return null;
+  try {
+    return await user.getIdToken(forceRefresh);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Persists a restaurant account, its owner/contact details, tables, and menu items
+ * to Firestore so it survives server container restarts permanently.
+ */
+export async function syncFullRestaurantToFirestore(
+  input: Omit<CloudRestaurantFullBundle, 'ownerUid'> & {
+    todaySales?: number;
+    lastSyncedBy?: string;
+  },
+): Promise<boolean> {
+  const user = firebaseAuth.currentUser;
+  if (!user || !user.emailVerified) return false;
+
+  const restaurantId = sanitizeId(input.restaurantId, 'rest-default');
+  const fingerprint = JSON.stringify({
+    name: input.name,
+    slug: input.slug,
+    ownerEmail: input.ownerEmail,
+    address: input.address,
+    mobile: input.mobile,
+    tables: input.tables.map((t) => `${t.tableId}:${t.tableNumber}:${t.label}:${t.capacity}:${t.isActive}`),
+    menu: input.menuItems.map((m) => `${m.itemId}:${m.name}:${m.price}:${m.halfPrice ?? ''}:${m.isAvailable}`),
+  });
+  if (syncedFingerprints.get(restaurantId) === fingerprint) {
+    return false;
+  }
+
+  const ownerUid = sanitizeId(user.uid);
+  const safeSlug = sanitizeSlug(input.slug || input.name);
+  const safeName = clampString(input.name, 120, 'Restaurant');
+  const safeType = clampString(input.restaurantType, 80, 'Casual Dining');
+  const safeCurrency = clampString(input.currency, 5, 'INR');
+  const safeSyncedBy = clampString(input.lastSyncedBy || user.displayName || user.email, 100, 'Owner');
+  const safeTables = input.tables.slice(0, 100);
+  const safeItems = input.menuItems.slice(0, 150);
+
+  // 1. Upsert parent /restaurants/{restaurantId}
+  const restPath = `restaurants/${restaurantId}`;
+  const restRef = doc(firestoreDb, 'restaurants', restaurantId);
+  let effectiveOwnerUid = ownerUid;
+  try {
+    const existingSnap = await getDoc(restRef);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as { ownerUid?: string };
+      if (existingData.ownerUid) {
+        effectiveOwnerUid = sanitizeId(existingData.ownerUid, ownerUid);
+      }
+      await updateDoc(restRef, {
+        name: safeName,
+        restaurantType: safeType,
+        currency: safeCurrency,
+        tableCount: Math.max(0, Math.min(5000, safeTables.length)),
+        menuItemCount: Math.max(0, Math.min(10000, safeItems.length)),
+        todaySales: Math.max(0, Math.round((input.todaySales || 0) * 100) / 100),
+        lastSyncedBy: safeSyncedBy,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(restRef, {
+        restaurantId,
+        ownerUid,
+        slug: safeSlug,
+        name: safeName,
+        restaurantType: safeType,
+        currency: safeCurrency,
+        accountStatus: 'active',
+        tableCount: Math.max(0, Math.min(5000, safeTables.length)),
+        menuItemCount: Math.max(0, Math.min(10000, safeItems.length)),
+        todaySales: Math.max(0, Math.round((input.todaySales || 0) * 100) / 100),
+        lastSyncedBy: safeSyncedBy,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, restPath);
+  }
+
+  // 2. Upsert owner/admin-only private details (/restaurants/{restaurantId}/private/details)
+  const detailsPath = `restaurants/${restaurantId}/private/details`;
+  const detailsRef = doc(firestoreDb, 'restaurants', restaurantId, 'private', 'details');
+  const safeOwnerEmail = clampString(input.ownerEmail || user.email, 200, 'owner@restaurant.local');
+  const safeOwnerName = clampString(input.ownerName || user.displayName, 100, 'Owner');
+  try {
+    const detailsSnap = await getDoc(detailsRef);
+    if (detailsSnap.exists()) {
+      await updateDoc(detailsRef, {
+        ownerName: safeOwnerName,
+        ownerEmail: safeOwnerEmail,
+        mobile: clampString(input.mobile, 30, ''),
+        address: clampString(input.address, 240, ''),
+        gstin: clampString(input.gstin, 30, ''),
+        openingHours: clampString(input.openingHours, 80, ''),
+        description: clampString(input.description, 500, ''),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(detailsRef, {
+        restaurantId,
+        ownerUid: effectiveOwnerUid,
+        ownerName: safeOwnerName,
+        ownerEmail: safeOwnerEmail,
+        mobile: clampString(input.mobile, 30, ''),
+        address: clampString(input.address, 240, ''),
+        gstin: clampString(input.gstin, 30, ''),
+        openingHours: clampString(input.openingHours, 80, ''),
+        description: clampString(input.description, 500, ''),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, detailsPath);
+  }
+
+  // 3. Upsert tables subcollection
+  for (const tbl of safeTables) {
+    const tableId = sanitizeId(tbl.tableId, `tbl-${tbl.tableNumber}`);
+    const tablePath = `restaurants/${restaurantId}/tables/${tableId}`;
+    const tableRef = doc(firestoreDb, 'restaurants', restaurantId, 'tables', tableId);
+    const safeCapacity = Math.max(1, Math.min(100, Math.round(tbl.capacity || 4)));
+    try {
+      const snap = await getDoc(tableRef);
+      if (snap.exists()) {
+        await updateDoc(tableRef, {
+          tableNumber: clampString(tbl.tableNumber, 20, '01'),
+          label: clampString(tbl.label, 80, `Table ${tbl.tableNumber}`),
+          capacity: safeCapacity,
+          isActive: Boolean(tbl.isActive),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(tableRef, {
+          tableId,
+          restaurantId,
+          ownerUid: effectiveOwnerUid,
+          tableNumber: clampString(tbl.tableNumber, 20, '01'),
+          label: clampString(tbl.label, 80, `Table ${tbl.tableNumber}`),
+          capacity: safeCapacity,
+          isActive: Boolean(tbl.isActive),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, tablePath);
+    }
+  }
+
+  // 4. Upsert menuItems subcollection
+  for (const item of safeItems) {
+    const itemId = sanitizeId(item.itemId, 'item');
+    const itemPath = `restaurants/${restaurantId}/menuItems/${itemId}`;
+    const itemRef = doc(firestoreDb, 'restaurants', restaurantId, 'menuItems', itemId);
+    const safePrice = Math.max(0, Math.min(1000000, Math.round((item.price || 0) * 100) / 100));
+    const safePrep = Math.max(0, Math.min(240, Math.round(item.prepTimeMins || 15)));
+    const safeDietary =
+      item.dietaryType === 'non_veg' || item.dietaryType === 'vegan' || item.dietaryType === 'egg'
+        ? item.dietaryType
+        : 'veg';
+    const basePayload: Record<string, unknown> = {
+      categoryName: clampString(item.categoryName, 80, 'Menu'),
+      name: clampString(item.name, 120, 'Dish'),
+      description: clampString(item.description, 500, ''),
+      price: safePrice,
+      dietaryType: safeDietary,
+      isAvailable: Boolean(item.isAvailable),
+      prepTimeMins: safePrep,
+      imageUrl: clampString(item.imageUrl, 500, ''),
+      updatedAt: serverTimestamp(),
+    };
+    if (typeof item.halfPrice === 'number' && item.halfPrice > 0 && item.halfPrice <= 1000000) {
+      basePayload.halfPrice = Math.round(item.halfPrice * 100) / 100;
+    }
+
+    try {
+      const snap = await getDoc(itemRef);
+      if (snap.exists()) {
+        await updateDoc(itemRef, basePayload);
+      } else {
+        await setDoc(itemRef, {
+          itemId,
+          restaurantId,
+          ownerUid: effectiveOwnerUid,
+          ...basePayload,
+          createdAt: serverTimestamp(),
+        });
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, itemPath);
+    }
+  }
+
+  syncedFingerprints.set(restaurantId, fingerprint);
+  return true;
+}
+
+/**
+ * Loads all cloud-backed restaurants (plus private details, tables, and menu items)
+ * that belong to the signed-in Google user (or all platform restaurants for Super Admin).
+ */
+export async function loadCloudRestaurantsForRestore(): Promise<CloudRestaurantFullBundle[]> {
+  const user = firebaseAuth.currentUser;
+  if (!user || !user.emailVerified) return [];
+
+  const isSuperAdmin = user.email?.trim().toLowerCase() === 'rkg606008@gmail.com';
+  const restPath = 'restaurants';
+  let restDocs: CloudRestaurantRecord[] = [];
+  try {
+    const q = isSuperAdmin
+      ? query(collection(firestoreDb, restPath), limit(50))
+      : query(collection(firestoreDb, restPath), where('ownerUid', '==', user.uid), limit(25));
+    const snap = await getDocs(q);
+    restDocs = snap.docs.map((d) => d.data() as CloudRestaurantRecord);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, restPath);
+  }
+
+  const bundles: CloudRestaurantFullBundle[] = [];
+  for (const rest of restDocs) {
+    const rid = sanitizeId(rest.restaurantId, '');
+    if (!rid) continue;
+
+    let details: Partial<CloudRestaurantFullBundle> = {};
+    try {
+      const detailsSnap = await getDoc(doc(firestoreDb, 'restaurants', rid, 'private', 'details'));
+      if (detailsSnap.exists()) {
+        details = detailsSnap.data() as Partial<CloudRestaurantFullBundle>;
+      }
+    } catch {
+      // Optional details doc for legacy records
+    }
+
+    let tables: CloudTableInput[] = [];
+    try {
+      const tq = isSuperAdmin
+        ? query(collection(firestoreDb, 'restaurants', rid, 'tables'), limit(100))
+        : query(
+            collection(firestoreDb, 'restaurants', rid, 'tables'),
+            where('ownerUid', '==', user.uid),
+            limit(100),
+          );
+      const tSnap = await getDocs(tq);
+      tables = tSnap.docs.map((d) => d.data() as CloudTableInput);
+    } catch {
+      // Optional tables subcollection
+    }
+
+    let menuItems: CloudMenuItemInput[] = [];
+    try {
+      const mq = isSuperAdmin
+        ? query(collection(firestoreDb, 'restaurants', rid, 'menuItems'), limit(150))
+        : query(
+            collection(firestoreDb, 'restaurants', rid, 'menuItems'),
+            where('ownerUid', '==', user.uid),
+            limit(150),
+          );
+      const mSnap = await getDocs(mq);
+      menuItems = mSnap.docs.map((d) => d.data() as CloudMenuItemInput);
+    } catch {
+      // Optional menu items subcollection
+    }
+
+    const status =
+      rest.accountStatus === 'suspended' || rest.accountStatus === 'deactivated'
+        ? rest.accountStatus
+        : 'active';
+
+    bundles.push({
+      restaurantId: rid,
+      ownerUid: rest.ownerUid,
+      slug: rest.slug,
+      name: rest.name,
+      restaurantType: rest.restaurantType || 'Casual Dining',
+      currency: rest.currency || 'INR',
+      accountStatus: status,
+      ownerName: details.ownerName || user.displayName || 'Owner',
+      ownerEmail: details.ownerEmail || user.email || '',
+      mobile: details.mobile || '',
+      address: details.address || '',
+      gstin: details.gstin || '',
+      openingHours: details.openingHours || '10:00 AM – 11:00 PM',
+      description: details.description || '',
+      tables,
+      menuItems,
+    });
+  }
+
+  return bundles;
+}
+
 /**
  * Subscribes to live Firestore order pulses for a restaurant workspace.
  * Strictly gated on an authenticated Firebase user and bounded with limit(50).
@@ -393,9 +735,8 @@ export function subscribeToFirestoreLiveOrders(
       onChange(snapshot.size);
     },
     (error) => {
-      // Only surface unexpected errors; permission denials on unsynced local demo restaurants are handled via handleFirestoreError
       if (error.code !== 'permission-denied') {
-        handleFirestoreError(error, OperationType.LIST, path);
+        console.warn(`Firestore liveOrders listener warning (${path}):`, error.code || error.message);
       }
     },
   );

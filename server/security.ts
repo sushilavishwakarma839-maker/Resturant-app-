@@ -1,10 +1,97 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { GlobalRole } from '../src/types/saas.js';
 
 const TOKEN_SECRET =
   process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
     ? process.env.SESSION_SECRET
     : crypto.randomBytes(32).toString('hex');
+
+let cachedTableLinkSecret: string | null = null;
+
+function getTableLinkSecret(): string {
+  if (cachedTableLinkSecret) return cachedTableLinkSecret;
+  const envSecret =
+    process.env.TABLE_LINK_SECRET ||
+    process.env.AUTH_TOKEN_SECRET ||
+    process.env.SESSION_SECRET ||
+    '';
+  if (envSecret.trim().length >= 16) {
+    cachedTableLinkSecret = crypto
+      .createHash('sha256')
+      .update(`tablepulse-table-url-v1:${envSecret.trim()}`)
+      .digest('hex');
+    return cachedTableLinkSecret;
+  }
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as {
+        appId?: string;
+        firestoreDatabaseId?: string;
+        projectId?: string;
+      };
+      const seed = `${raw.projectId || ''}|${raw.appId || ''}|${raw.firestoreDatabaseId || ''}`;
+      if (seed.replace(/\|/g, '').length >= 12) {
+        cachedTableLinkSecret = crypto
+          .createHash('sha256')
+          .update(`tablepulse-table-url-v1:${seed}`)
+          .digest('hex');
+        return cachedTableLinkSecret;
+      }
+    }
+  } catch {
+    // Fallback below if config is unreadable
+  }
+  cachedTableLinkSecret = crypto
+    .createHash('sha256')
+    .update(`tablepulse-table-url-v1:${TOKEN_SECRET}`)
+    .digest('hex');
+  return cachedTableLinkSecret;
+}
+
+export interface TableLinkSignInput {
+  restaurantId: string;
+  slug: string;
+  tableId: string;
+  tableNumber: string;
+  tagUid: string;
+}
+
+export function signTableLink(input: TableLinkSignInput): string {
+  const payload = [
+    input.restaurantId.trim(),
+    input.slug.trim(),
+    input.tableId.trim(),
+    input.tableNumber.trim(),
+    input.tagUid.trim(),
+  ].join('|');
+  return crypto
+    .createHmac('sha256', getTableLinkSecret())
+    .update(payload)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+export function verifyTableLink(
+  input: TableLinkSignInput,
+  candidateKey: string | undefined | null,
+): boolean {
+  if (!candidateKey || typeof candidateKey !== 'string') return false;
+  const cleaned = candidateKey.trim().toLowerCase();
+  if (!/^[a-f0-9]{16}$/.test(cleaned)) return false;
+  const expected = signTableLink(input);
+  const a = Buffer.from(cleaned, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+export function buildSignedTablePath(input: TableLinkSignInput): string {
+  const key = signTableLink(input);
+  return `/r/${encodeURIComponent(input.slug.trim())}/t/${encodeURIComponent(input.tableNumber.trim())}?k=${key}`;
+}
 
 export interface TokenPayload {
   sub: string;

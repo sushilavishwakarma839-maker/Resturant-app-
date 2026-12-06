@@ -1,7 +1,10 @@
 import type { User } from 'firebase/auth';
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { apiFetch } from '../lib/api';
 import {
   FIREBASE_META,
+  getFirebaseIdToken,
+  loadCloudRestaurantsForRestore,
   signInWithGooglePopup,
   signOutFirebaseUser,
   subscribeToFirebaseAuth,
@@ -18,9 +21,11 @@ interface FirebaseContextValue {
   firestoreDatabaseId: string;
   signingIn: boolean;
   authError: string | null;
+  cloudRestoredCount: number;
   signInWithGoogle: () => Promise<User | null>;
   signOutFirebase: () => Promise<void>;
   recheckConnection: () => Promise<void>;
+  restoreCloudAccountsNow: () => Promise<number>;
 }
 
 const FirebaseContext = createContext<FirebaseContextValue | null>(null);
@@ -31,11 +36,33 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
   const [connectionState, setConnectionState] = useState<FirebaseConnectionState>('checking');
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [cloudRestoredCount, setCloudRestoredCount] = useState(0);
+  const restoredUidsRef = useRef<Set<string>>(new Set());
 
   const recheckConnection = useCallback(async () => {
     setConnectionState('checking');
     const result = await testConnection();
     setConnectionState(result);
+  }, []);
+
+  const restoreCloudAccountsNow = useCallback(async (): Promise<number> => {
+    try {
+      const idToken = await getFirebaseIdToken();
+      if (!idToken) return 0;
+      const cloudRestaurants = await loadCloudRestaurantsForRestore();
+      if (cloudRestaurants.length === 0) return 0;
+      const res = await apiFetch<{ restoredCount: number }>('/api/sync/restore-from-cloud', {
+        method: 'POST',
+        auth: false,
+        body: { idToken, cloudRestaurants },
+      });
+      if (res.restoredCount > 0) {
+        setCloudRestoredCount((prev) => prev + res.restoredCount);
+      }
+      return res.restoredCount;
+    } catch {
+      return 0;
+    }
   }, []);
 
   useEffect(() => {
@@ -50,10 +77,14 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
         void syncUserProfileToFirestore(user).catch(() => {
           // Non-blocking profile sync on session restore
         });
+        if (!restoredUidsRef.current.has(user.uid)) {
+          restoredUidsRef.current.add(user.uid);
+          void restoreCloudAccountsNow();
+        }
       }
     });
     return unsub;
-  }, []);
+  }, [restoreCloudAccountsNow]);
 
   const signInWithGoogle = useCallback(async (): Promise<User | null> => {
     setSigningIn(true);
@@ -84,9 +115,11 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
         firestoreDatabaseId: FIREBASE_META.firestoreDatabaseId,
         signingIn,
         authError,
+        cloudRestoredCount,
         signInWithGoogle,
         signOutFirebase,
         recheckConnection,
+        restoreCloudAccountsNow,
       }}
     >
       {children}

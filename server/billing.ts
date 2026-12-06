@@ -38,9 +38,10 @@ export function calculateAuthoritativeBill(
   let subtotal = 0;
 
   for (const order of activeOrders) {
-    for (const item of order.items) {
+    for (const item of order.items || []) {
+      const addons = Array.isArray(item.addons) ? item.addons : [];
       const addonSummary =
-        item.addons.length > 0 ? ` + ${item.addons.map((a) => a.name).join(', ')}` : '';
+        addons.length > 0 ? ` + ${addons.map((a) => a.name).join(', ')}` : '';
       const variantSummary = item.variantName ? ` (${item.variantName})` : '';
       const lineTotal = round2(item.lineTotal);
       subtotal = round2(subtotal + lineTotal);

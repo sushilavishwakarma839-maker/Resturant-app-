@@ -3,22 +3,37 @@ import {
   Building2,
   CreditCard,
   Database,
-  Eye,
   Headphones,
   LayoutDashboard,
   Loader2,
   LogOut,
+  Mail,
+  MapPin,
   Menu,
+  Phone,
   Plus,
+  QrCode,
   RefreshCw,
   Settings,
   Shield,
+  Users,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import { apiFetch } from '../lib/api';
 import { formatDateTime, formatMoney } from '../lib/exporters';
+import { syncFullRestaurantToFirestore } from '../lib/firebase';
 import type {
   AuditLog,
   AuthSession,
@@ -50,6 +65,10 @@ interface AdminRestaurantRow {
   createdAt: string;
   tablesCount: number;
   activeNfcCount: number;
+  allowRestaurantTableControl?: boolean;
+  subscriptionRequired?: boolean;
+  kitchenSmsEnabled?: boolean;
+  kitchenAlertPhone?: string;
   subscription: {
     id: string;
     planId: string;
@@ -61,9 +80,28 @@ interface AdminRestaurantRow {
   } | null;
 }
 
+interface AdminUserRow {
+  id: string;
+  fullName: string;
+  email: string;
+  mobile: string;
+  globalRole: 'super_admin' | 'owner' | 'staff';
+  roleLabel: string;
+  isActive: boolean;
+  hasPassword: boolean;
+  createdAt: string;
+  restaurants: Array<{
+    id: string;
+    name: string;
+    slug: string;
+    roleLabel: string;
+  }>;
+}
+
 interface AdminOverviewData {
   metrics: {
     totalRestaurants: number;
+    totalUsers?: number;
     activeSubscriptions: number;
     expiredSubscriptions: number;
     totalRevenue: number;
@@ -72,15 +110,29 @@ interface AdminOverviewData {
     openSupportTickets: number;
   };
   restaurants: AdminRestaurantRow[];
+  users?: AdminUserRow[];
   plans: SubscriptionPlan[];
   payments: SubscriptionPayment[];
   supportTickets: SupportTicket[];
   auditLogs: AuditLog[];
   platformSettings: PlatformSettings;
-  revenueSeries: Array<{ month: string; revenue: number }>;
+  revenueSeries: Array<{
+    month: string;
+    label?: string;
+    revenue: number;
+    paymentsCount?: number;
+  }>;
 }
 
-type AdminTab = 'overview' | 'restaurants' | 'plans' | 'payments' | 'support' | 'settings' | 'audit';
+type AdminTab =
+  | 'overview'
+  | 'restaurants'
+  | 'users'
+  | 'plans'
+  | 'payments'
+  | 'support'
+  | 'settings'
+  | 'audit';
 
 interface SuperAdminDashboardProps {
   session: AuthSession;
@@ -96,6 +148,9 @@ export function SuperAdminDashboard({ session, onLogout, onNavigate }: SuperAdmi
   const [refreshing, setRefreshing] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [restaurantFilter, setRestaurantFilter] = useState<'all' | 'active' | 'suspended' | 'expiring'>('all');
+  const [userSearch, setUserSearch] = useState('');
+  const [userRoleFilter, setUserRoleFilter] = useState<'all' | 'owner' | 'staff' | 'super_admin'>('all');
 
   // New Plan Form
   const [showPlanModal, setShowPlanModal] = useState(false);
@@ -120,6 +175,7 @@ export function SuperAdminDashboard({ session, onLogout, onNavigate }: SuperAdmi
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [inspectRestaurantId, setInspectRestaurantId] = useState<string | null>(null);
   const [checkingFirebase, setCheckingFirebase] = useState(false);
+  const [revenueChartType, setRevenueChartType] = useState<'area' | 'bar'>('area');
 
   // Confirmation dialogs for destructive admin actions
   const [confirmAction, setConfirmAction] = useState<
@@ -134,6 +190,7 @@ export function SuperAdminDashboard({ session, onLogout, onNavigate }: SuperAdmi
     firebaseUser,
     connectionState,
     signingIn,
+    cloudRestoredCount,
     signInWithGoogle,
     signOutFirebase,
     recheckConnection,
@@ -216,7 +273,51 @@ export function SuperAdminDashboard({ session, onLogout, onNavigate }: SuperAdmi
   useEffect(() => {
     void loadData();
     void loadFirebaseDiagnostics();
-  }, [loadData, loadFirebaseDiagnostics]);
+  }, [loadData, loadFirebaseDiagnostics, cloudRestoredCount]);
+
+  // Automatic Firestore backup of all platform restaurants when Super Admin is signed in with Google
+  useEffect(() => {
+    if (!firebaseUser?.emailVerified || !data?.restaurants?.length) return;
+    if (firebaseUser.email?.trim().toLowerCase() !== 'rkg606008@gmail.com') return;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        for (const r of data.restaurants) {
+          try {
+            const detail = await apiFetch<{
+              tables: Array<{ id: string; tableNumber: string; label: string; capacity: number }>;
+            }>(`/api/admin/restaurants/${r.id}/details`);
+            await syncFullRestaurantToFirestore({
+              restaurantId: r.id,
+              slug: r.slug,
+              name: r.name,
+              restaurantType: r.restaurantType,
+              currency: r.currency,
+              accountStatus: r.accountStatus,
+              ownerName: r.ownerName || 'Owner',
+              ownerEmail: r.ownerEmail || r.email || '',
+              mobile: r.mobile || r.ownerMobile || '',
+              address: r.address || '',
+              gstin: r.gstin || '',
+              openingHours: r.openingHours || '10:00 AM – 11:00 PM',
+              description: '',
+              tables: detail.tables.map((t) => ({
+                tableId: t.id,
+                tableNumber: t.tableNumber,
+                label: t.label,
+                capacity: t.capacity,
+                isActive: true,
+              })),
+              menuItems: [],
+              lastSyncedBy: 'Super Admin',
+            });
+          } catch {
+            // Non-blocking background backup per restaurant
+          }
+        }
+      })();
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [firebaseUser, data?.restaurants]);
 
   const handleRestaurantStatus = async (id: string, accountStatus: 'active' | 'suspended' | 'deactivated') => {
     setBusyActionId(`status:${id}`);
@@ -342,9 +443,92 @@ export function SuperAdminDashboard({ session, onLogout, onNavigate }: SuperAdmi
     }
   };
 
+  const handleToggleUserStatus = async (userRow: AdminUserRow, nextActive: boolean) => {
+    setBusyActionId(`user:${userRow.id}`);
+    try {
+      await apiFetch(`/api/admin/users/${userRow.id}/status`, {
+        method: 'PATCH',
+        body: { isActive: nextActive },
+      });
+      showNotice(
+        nextActive
+          ? `${userRow.fullName} account activated.`
+          : `${userRow.fullName} account deactivated.`,
+      );
+      await loadData();
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Unable to update user status.');
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleToggleRestaurantControl = async (
+    r: AdminRestaurantRow,
+    patch: { allowRestaurantTableControl?: boolean; subscriptionRequired?: boolean },
+  ) => {
+    const key =
+      typeof patch.allowRestaurantTableControl === 'boolean'
+        ? `ctrl-table:${r.id}`
+        : `ctrl-sub:${r.id}`;
+    setBusyActionId(key);
+    try {
+      await apiFetch(`/api/admin/restaurants/${r.id}/controls`, {
+        method: 'PATCH',
+        body: patch,
+      });
+      if (typeof patch.allowRestaurantTableControl === 'boolean') {
+        showNotice(
+          patch.allowRestaurantTableControl
+            ? `${r.name} can now add/remove tables and manage table URLs.`
+            : `${r.name} table & URL management locked back to Admin only.`,
+        );
+      } else if (typeof patch.subscriptionRequired === 'boolean') {
+        showNotice(
+          patch.subscriptionRequired
+            ? `Subscription enforcement turned ON for ${r.name}.`
+            : `Subscription check turned OFF (free access) for ${r.name}.`,
+        );
+      }
+      await loadData();
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : 'Unable to update restaurant control.');
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const allUsers = data?.users || [];
+  const filteredUsers = allUsers.filter((u) => {
+    const q = userSearch.trim().toLowerCase();
+    const matchesSearch =
+      !q ||
+      u.fullName.toLowerCase().includes(q) ||
+      u.email.toLowerCase().includes(q) ||
+      (u.mobile || '').toLowerCase().includes(q) ||
+      u.roleLabel.toLowerCase().includes(q) ||
+      u.restaurants.some(
+        (r) => r.name.toLowerCase().includes(q) || r.slug.toLowerCase().includes(q),
+      );
+    if (!matchesSearch) return false;
+    if (userRoleFilter !== 'all' && u.globalRole !== userRoleFilter) return false;
+    return true;
+  });
+
   const navItems: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboard; badge?: number }> = [
     { id: 'overview', label: 'Platform Overview', icon: LayoutDashboard },
-    { id: 'restaurants', label: 'Restaurants', icon: Building2 },
+    {
+      id: 'restaurants',
+      label: 'Restaurants',
+      icon: Building2,
+      badge: data?.metrics.totalRestaurants || undefined,
+    },
+    {
+      id: 'users',
+      label: 'All Users',
+      icon: Users,
+      badge: allUsers.length || data?.metrics.totalUsers || undefined,
+    },
     { id: 'plans', label: 'Subscription Plans', icon: CreditCard },
     { id: 'payments', label: 'Revenue Ledger', icon: Activity },
     {
@@ -357,13 +541,31 @@ export function SuperAdminDashboard({ session, onLogout, onNavigate }: SuperAdmi
     { id: 'audit', label: 'Audit Logs', icon: Shield },
   ];
 
-  const filteredRestaurants = (data?.restaurants || []).filter(
-    (r) =>
-      r.name.toLowerCase().includes(search.toLowerCase()) ||
-      r.slug.toLowerCase().includes(search.toLowerCase()) ||
-      r.ownerName.toLowerCase().includes(search.toLowerCase()) ||
-      r.address.toLowerCase().includes(search.toLowerCase()),
-  );
+  const allRestaurants = data?.restaurants || [];
+  const filteredRestaurants = allRestaurants.filter((r) => {
+    const q = search.trim().toLowerCase();
+    const matchesSearch =
+      !q ||
+      r.name.toLowerCase().includes(q) ||
+      r.slug.toLowerCase().includes(q) ||
+      r.ownerName.toLowerCase().includes(q) ||
+      (r.ownerEmail || '').toLowerCase().includes(q) ||
+      r.email.toLowerCase().includes(q) ||
+      r.mobile.toLowerCase().includes(q) ||
+      r.address.toLowerCase().includes(q);
+    if (!matchesSearch) return false;
+    if (restaurantFilter === 'active') return r.accountStatus === 'active';
+    if (restaurantFilter === 'suspended') return r.accountStatus !== 'active';
+    if (restaurantFilter === 'expiring') {
+      return (
+        !r.subscription ||
+        r.subscription.status === 'expired' ||
+        r.subscription.status === 'grace_period' ||
+        r.subscription.daysRemaining <= 7
+      );
+    }
+    return true;
+  });
 
   const selectTab = (next: AdminTab) => {
     setTab(next);
@@ -426,7 +628,7 @@ export function SuperAdminDashboard({ session, onLogout, onNavigate }: SuperAdmi
       <aside className="w-60 bg-[#141413] text-stone-200 hidden lg:flex flex-col shrink-0 border-r border-stone-800">
         <div className="h-14 px-4 flex items-center justify-between border-b border-stone-800 shrink-0">
           <span className="font-display font-bold text-white text-sm tracking-tight">
-            TablePulse Admin
+            Resturant - Hub Admin
           </span>
         </div>
         {renderSidebarNav()}
@@ -446,7 +648,7 @@ export function SuperAdminDashboard({ session, onLogout, onNavigate }: SuperAdmi
           <aside className="w-72 max-w-[82vw] bg-[#141413] text-stone-200 flex flex-col h-full shadow-xl tp-drawer">
             <div className="h-14 px-4 flex items-center justify-between border-b border-stone-800 shrink-0">
               <span className="font-display font-bold text-white text-sm tracking-tight">
-                TablePulse Admin
+                Resturant - Hub Admin
               </span>
               <button
                 type="button"
@@ -560,28 +762,330 @@ export function SuperAdminDashboard({ session, onLogout, onNavigate }: SuperAdmi
                     ))}
                   </div>
 
-                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                    <div className="lg:col-span-2 bg-white border border-[#E5E2DC] rounded-xl p-4 sm:p-5 min-w-0">
-                      <h2 className="text-base font-display font-bold text-stone-900 mb-4">
-                        Subscription Revenue Trend
-                      </h2>
-                      {data.revenueSeries.length === 0 ? (
-                        <p className="text-xs text-stone-500 py-14 text-center">
-                          No verified subscription payments recorded yet.
+                  {/* Prominent Registered Restaurants Showcase (Visible Immediately on Overview) */}
+                  <section className="bg-white border border-[#E5E2DC] rounded-xl overflow-hidden min-w-0">
+                    <div className="px-4 sm:px-5 py-4 border-b border-[#E5E2DC] flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <h2 className="text-base sm:text-lg font-display font-bold text-stone-900">
+                          Registered Restaurants ({data.restaurants.length})
+                        </h2>
+                        <p className="text-xs text-stone-500 mt-0.5">
+                          Inspect owner contact, full address, table counts, QR codes, and signed table URLs.
                         </p>
-                      ) : (
-                        <div className="h-64">
-                          <ResponsiveContainer width="100%" height="100%">
-                            <BarChart data={data.revenueSeries}>
-                              <CartesianGrid strokeDasharray="3 3" stroke="#E5E2DC" />
-                              <XAxis dataKey="month" tick={{ fontSize: 12, fill: '#57534E' }} />
-                              <YAxis tick={{ fontSize: 12, fill: '#57534E' }} />
-                              <Tooltip />
-                              <Bar dataKey="revenue" fill="#15803D" radius={[4, 4, 0, 0]} />
-                            </BarChart>
-                          </ResponsiveContainer>
-                        </div>
-                      )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setTab('restaurants')}
+                        className="h-9 px-3.5 text-xs font-semibold text-stone-900 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg shrink-0 cursor-pointer"
+                      >
+                        Manage All Restaurants
+                      </button>
+                    </div>
+
+                    {data.restaurants.length === 0 ? (
+                      <div className="p-10 text-center text-xs text-stone-500">
+                        No restaurants registered yet.
+                      </div>
+                    ) : (
+                      <div className="p-4 sm:p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
+                        {data.restaurants.map((r) => (
+                          <div
+                            key={r.id}
+                            className="p-4 rounded-xl border border-[#E5E2DC] bg-[#F8F7F5]/55 hover:border-stone-400 transition-colors flex flex-col justify-between gap-3.5 min-w-0"
+                          >
+                            <div className="space-y-2.5 min-w-0">
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => setInspectRestaurantId(r.id)}
+                                    className="text-base font-display font-bold text-stone-900 hover:text-[#15803D] text-left break-words leading-snug cursor-pointer"
+                                  >
+                                    {r.name}
+                                  </button>
+                                  <p className="text-xs text-stone-500 mt-0.5 break-words">
+                                    {r.restaurantType} · Code:{' '}
+                                    <span className="font-mono font-semibold text-stone-700">{r.slug}</span>
+                                  </p>
+                                </div>
+                                <span
+                                  className={`text-xs font-semibold capitalize shrink-0 ${
+                                    r.accountStatus === 'active'
+                                      ? 'text-[#15803D]'
+                                      : r.accountStatus === 'suspended'
+                                        ? 'text-amber-700'
+                                        : 'text-red-700'
+                                  }`}
+                                >
+                                  {r.accountStatus}
+                                </span>
+                              </div>
+
+                              <div className="space-y-1 text-xs text-stone-700">
+                                <p className="flex items-center gap-1.5 min-w-0">
+                                  <Users className="w-3.5 h-3.5 text-stone-400 shrink-0" strokeWidth={1.75} />
+                                  <span className="font-medium text-stone-900 truncate">{r.ownerName}</span>
+                                  <span className="text-stone-300">·</span>
+                                  <span className="font-mono text-stone-700 truncate">
+                                    {r.mobile || r.ownerMobile || '—'}
+                                  </span>
+                                </p>
+                                <p className="flex items-center gap-1.5 min-w-0">
+                                  <Mail className="w-3.5 h-3.5 text-stone-400 shrink-0" strokeWidth={1.75} />
+                                  <span className="font-mono text-[11px] text-stone-600 truncate">
+                                    {r.ownerEmail || r.email}
+                                  </span>
+                                </p>
+                                {r.address && (
+                                  <p className="flex items-start gap-1.5 min-w-0">
+                                    <MapPin className="w-3.5 h-3.5 text-stone-400 shrink-0 mt-0.5" strokeWidth={1.75} />
+                                    <span className="text-stone-600 leading-snug break-words line-clamp-2">
+                                      {r.address}
+                                    </span>
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="pt-3 border-t border-[#E5E2DC] flex flex-wrap items-center justify-between gap-2.5">
+                              <div className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums">
+                                <span className="font-semibold text-stone-900">
+                                  {r.tablesCount} tables
+                                </span>
+                                <span className="text-[#15803D] font-semibold">
+                                  {r.activeNfcCount} QR/NFC
+                                </span>
+                                {r.subscription && (
+                                  <span className="font-sans text-stone-500">
+                                    {r.subscription.plan?.name || 'Plan'} ({r.subscription.daysRemaining}d)
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setInspectRestaurantId(r.id)}
+                                className="h-9 px-3.5 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                              >
+                                <QrCode className="w-3.5 h-3.5" strokeWidth={1.75} />
+                                QR, Table URLs &amp; Manage
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                    <div className="lg:col-span-2 bg-white border border-[#E5E2DC] rounded-xl p-4 sm:p-5 min-w-0 flex flex-col">
+                      {(() => {
+                        const series = (data.revenueSeries || []).map((pt) => ({
+                          ...pt,
+                          displayLabel: pt.label || pt.month,
+                          paymentsCount: pt.paymentsCount ?? (pt.revenue > 0 ? 1 : 0),
+                        }));
+                        const totalSixMonth = series.reduce((sum, pt) => sum + pt.revenue, 0);
+                        const peakPoint = series.reduce(
+                          (best, pt) => (pt.revenue > best.revenue ? pt : best),
+                          series[0] || { displayLabel: '—', revenue: 0, paymentsCount: 0 },
+                        );
+                        const totalPaymentsCount = series.reduce((sum, pt) => sum + pt.paymentsCount, 0);
+                        const formatCompactInr = (val: number) => {
+                          if (val >= 100000) return `₹${(val / 100000).toFixed(1)}L`;
+                          if (val >= 1000) return `₹${(val / 1000).toFixed(val % 1000 === 0 ? 0 : 1)}k`;
+                          return `₹${val}`;
+                        };
+
+                        return (
+                          <>
+                            <div className="flex flex-wrap items-start justify-between gap-3 mb-4">
+                              <div className="min-w-0">
+                                <h2 className="text-base font-display font-bold text-stone-900">
+                                  Subscription Revenue Trend
+                                </h2>
+                                <p className="text-xs text-stone-500 mt-0.5">
+                                  Last 6 months of verified subscription collections
+                                </p>
+                              </div>
+
+                              <div className="inline-flex items-center p-0.5 bg-[#F2F0EC] rounded-lg border border-[#E5E2DC] shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setRevenueChartType('area')}
+                                  className={`h-7 px-2.5 text-[11px] font-semibold rounded-md cursor-pointer ${
+                                    revenueChartType === 'area'
+                                      ? 'bg-white text-stone-900 shadow-xs'
+                                      : 'text-stone-600 hover:text-stone-900'
+                                  }`}
+                                >
+                                  Trend
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setRevenueChartType('bar')}
+                                  className={`h-7 px-2.5 text-[11px] font-semibold rounded-md cursor-pointer ${
+                                    revenueChartType === 'bar'
+                                      ? 'bg-white text-stone-900 shadow-xs'
+                                      : 'text-stone-600 hover:text-stone-900'
+                                  }`}
+                                >
+                                  Bars
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-3 gap-2.5 mb-4 p-3 rounded-lg bg-[#F8F7F5] border border-[#E5E2DC]/80">
+                              <div className="min-w-0">
+                                <p className="text-[11px] text-stone-500 truncate">6-Month Total</p>
+                                <p className="text-xs sm:text-sm font-mono font-bold tabular-nums text-stone-900 mt-0.5 truncate">
+                                  {formatMoney(totalSixMonth, 'INR')}
+                                </p>
+                              </div>
+                              <div className="min-w-0 border-l border-[#E5E2DC] pl-2.5">
+                                <p className="text-[11px] text-stone-500 truncate">Peak Month</p>
+                                <p className="text-xs sm:text-sm font-mono font-bold tabular-nums text-[#15803D] mt-0.5 truncate">
+                                  {peakPoint.revenue > 0 ? peakPoint.displayLabel : '—'}
+                                </p>
+                              </div>
+                              <div className="min-w-0 border-l border-[#E5E2DC] pl-2.5">
+                                <p className="text-[11px] text-stone-500 truncate">Verified Invoices</p>
+                                <p className="text-xs sm:text-sm font-mono font-bold tabular-nums text-stone-900 mt-0.5">
+                                  {totalPaymentsCount}
+                                </p>
+                              </div>
+                            </div>
+
+                            {series.length === 0 ? (
+                              <p className="text-xs text-stone-500 py-14 text-center">
+                                No verified subscription payments recorded yet.
+                              </p>
+                            ) : (
+                              <div className="h-64 w-full min-w-0">
+                                <ResponsiveContainer width="100%" height="100%">
+                                  {revenueChartType === 'area' ? (
+                                    <AreaChart
+                                      data={series}
+                                      margin={{ top: 10, right: 12, left: 0, bottom: 2 }}
+                                    >
+                                      <defs>
+                                        <linearGradient id="tpSubRevenueGrad" x1="0" y1="0" x2="0" y2="1">
+                                          <stop offset="5%" stopColor="#15803D" stopOpacity={0.28} />
+                                          <stop offset="95%" stopColor="#15803D" stopOpacity={0.02} />
+                                        </linearGradient>
+                                      </defs>
+                                      <CartesianGrid
+                                        strokeDasharray="3 3"
+                                        vertical={false}
+                                        stroke="#E5E2DC"
+                                      />
+                                      <XAxis
+                                        dataKey="displayLabel"
+                                        axisLine={false}
+                                        tickLine={false}
+                                        tick={{ fontSize: 11, fill: '#57534E' }}
+                                        dy={6}
+                                      />
+                                      <YAxis
+                                        axisLine={false}
+                                        tickLine={false}
+                                        width={54}
+                                        tickFormatter={formatCompactInr}
+                                        tick={{ fontSize: 11, fill: '#57534E' }}
+                                      />
+                                      <Tooltip
+                                        cursor={{ stroke: '#15803D', strokeWidth: 1, strokeDasharray: '4 4' }}
+                                        content={({ active, payload }) => {
+                                          if (!active || !payload?.length) return null;
+                                          const row = payload[0].payload as {
+                                            displayLabel: string;
+                                            revenue: number;
+                                            paymentsCount: number;
+                                          };
+                                          return (
+                                            <div className="rounded-lg bg-stone-900 text-white px-3 py-2 text-xs shadow-lg border border-stone-800 space-y-0.5">
+                                              <p className="text-stone-300 font-medium">{row.displayLabel}</p>
+                                              <p className="font-mono font-bold text-sm text-green-400 tabular-nums">
+                                                {formatMoney(row.revenue, 'INR')}
+                                              </p>
+                                              <p className="text-[11px] text-stone-400">
+                                                {row.paymentsCount} verified{' '}
+                                                {row.paymentsCount === 1 ? 'payment' : 'payments'}
+                                              </p>
+                                            </div>
+                                          );
+                                        }}
+                                      />
+                                      <Area
+                                        type="monotone"
+                                        dataKey="revenue"
+                                        stroke="#15803D"
+                                        strokeWidth={2.5}
+                                        fill="url(#tpSubRevenueGrad)"
+                                        dot={{ r: 3.5, fill: '#FFFFFF', stroke: '#15803D', strokeWidth: 2 }}
+                                        activeDot={{ r: 5.5, fill: '#15803D', stroke: '#FFFFFF', strokeWidth: 2 }}
+                                      />
+                                    </AreaChart>
+                                  ) : (
+                                    <BarChart
+                                      data={series}
+                                      margin={{ top: 10, right: 12, left: 0, bottom: 2 }}
+                                    >
+                                      <CartesianGrid
+                                        strokeDasharray="3 3"
+                                        vertical={false}
+                                        stroke="#E5E2DC"
+                                      />
+                                      <XAxis
+                                        dataKey="displayLabel"
+                                        axisLine={false}
+                                        tickLine={false}
+                                        tick={{ fontSize: 11, fill: '#57534E' }}
+                                        dy={6}
+                                      />
+                                      <YAxis
+                                        axisLine={false}
+                                        tickLine={false}
+                                        width={54}
+                                        tickFormatter={formatCompactInr}
+                                        tick={{ fontSize: 11, fill: '#57534E' }}
+                                      />
+                                      <Tooltip
+                                        cursor={{ fill: '#F2F0EC' }}
+                                        content={({ active, payload }) => {
+                                          if (!active || !payload?.length) return null;
+                                          const row = payload[0].payload as {
+                                            displayLabel: string;
+                                            revenue: number;
+                                            paymentsCount: number;
+                                          };
+                                          return (
+                                            <div className="rounded-lg bg-stone-900 text-white px-3 py-2 text-xs shadow-lg border border-stone-800 space-y-0.5">
+                                              <p className="text-stone-300 font-medium">{row.displayLabel}</p>
+                                              <p className="font-mono font-bold text-sm text-green-400 tabular-nums">
+                                                {formatMoney(row.revenue, 'INR')}
+                                              </p>
+                                              <p className="text-[11px] text-stone-400">
+                                                {row.paymentsCount} verified{' '}
+                                                {row.paymentsCount === 1 ? 'payment' : 'payments'}
+                                              </p>
+                                            </div>
+                                          );
+                                        }}
+                                      />
+                                      <Bar
+                                        dataKey="revenue"
+                                        fill="#15803D"
+                                        radius={[6, 6, 0, 0]}
+                                        maxBarSize={36}
+                                      />
+                                    </BarChart>
+                                  )}
+                                </ResponsiveContainer>
+                              </div>
+                            )}
+                          </>
+                        );
+                      })()}
                     </div>
 
                     <div className="bg-white border border-[#E5E2DC] rounded-xl p-4 sm:p-5 min-w-0">
@@ -620,173 +1124,180 @@ export function SuperAdminDashboard({ session, onLogout, onNavigate }: SuperAdmi
                       </div>
                     </div>
                   </div>
-
-                  {/* Restaurants Directory on Overview */}
-                  <div className="bg-white border border-[#E5E2DC] rounded-xl overflow-hidden min-w-0">
-                    <div className="px-4 sm:px-5 py-4 border-b border-[#E5E2DC] flex items-center justify-between gap-3">
-                      <h2 className="text-base font-display font-bold text-stone-900">
-                        Restaurants Directory ({data.restaurants.length})
-                      </h2>
-                      <button
-                        type="button"
-                        onClick={() => setTab('restaurants')}
-                        className="text-xs font-semibold text-[#15803D] hover:underline shrink-0 cursor-pointer"
-                      >
-                        Manage All
-                      </button>
-                    </div>
-                    {data.restaurants.length === 0 ? (
-                      <div className="p-8 text-center text-xs text-stone-500">
-                        No restaurants registered yet.
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-[#E5E2DC]/70">
-                        {data.restaurants.map((r) => (
-                          <div
-                            key={r.id}
-                            className="p-4 flex flex-wrap items-center justify-between gap-3 hover:bg-[#F8F7F5]/70"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <p className="text-sm sm:text-[15px] font-display font-semibold text-stone-900 break-words leading-snug">
-                                {r.name}{' '}
-                                <span className="text-xs font-sans font-normal text-stone-500">
-                                  · {r.restaurantType}
-                                </span>
-                              </p>
-                              <p className="text-xs text-stone-600 mt-0.5 break-words leading-relaxed">
-                                {r.ownerName} · {r.mobile || r.ownerMobile} · {r.email}
-                              </p>
-                              {r.address && (
-                                <p className="text-xs text-stone-500 mt-0.5 break-words">{r.address}</p>
-                              )}
-                            </div>
-                            <div className="flex flex-wrap items-center gap-3 sm:gap-4 text-xs shrink-0">
-                              <div className="text-left sm:text-right font-mono tabular-nums">
-                                <p className="font-semibold text-stone-900">{r.tablesCount} tables</p>
-                                <p className="text-xs text-[#15803D]">
-                                  {r.activeNfcCount} NFC active
-                                </p>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => setInspectRestaurantId(r.id)}
-                                className="h-9 px-3 text-xs font-semibold text-white bg-stone-900 hover:bg-stone-800 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                              >
-                                <Eye className="w-3.5 h-3.5" strokeWidth={1.75} /> Info &amp; Table URLs
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
                 </>
               )}
 
               {tab === 'restaurants' && (
-                <div className="bg-white border border-[#E5E2DC] rounded-xl overflow-hidden min-w-0 max-w-full">
-                  <div className="p-4 border-b border-[#E5E2DC] flex flex-wrap items-center justify-between gap-3">
-                    <h2 className="text-base font-display font-bold text-stone-900">
-                      Registered Restaurants ({filteredRestaurants.length})
-                    </h2>
-                    <input
-                      type="search"
-                      aria-label="Search restaurants"
-                      value={search}
-                      onChange={(e) => setSearch(e.target.value)}
-                      placeholder="Search restaurant, owner, address..."
-                      className="h-9 px-3 text-xs border border-stone-300 rounded-lg w-full sm:w-64 bg-white text-stone-900 focus:border-[#15803D]"
-                    />
+                <div className="space-y-4 min-w-0 max-w-full">
+                  <div className="bg-white border border-[#E5E2DC] rounded-xl p-4 sm:p-5 space-y-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <h2 className="text-base sm:text-lg font-display font-bold text-stone-900">
+                          Registered Restaurants ({filteredRestaurants.length} of {allRestaurants.length})
+                        </h2>
+                        <p className="text-xs text-stone-500 mt-0.5">
+                          Full directory with owner contact, address, table allocation, subscription controls, and table QR/URLs.
+                        </p>
+                      </div>
+                      <input
+                        type="search"
+                        aria-label="Search restaurants"
+                        value={search}
+                        onChange={(e) => setSearch(e.target.value)}
+                        placeholder="Search restaurant, code, owner, phone, address..."
+                        className="h-10 px-3 text-xs border border-stone-300 rounded-lg w-full sm:w-80 bg-white text-stone-900 focus:border-[#15803D]"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#E5E2DC]/70">
+                      {(
+                        [
+                          { id: 'all', label: `All (${allRestaurants.length})` },
+                          {
+                            id: 'active',
+                            label: `Active (${allRestaurants.filter((r) => r.accountStatus === 'active').length})`,
+                          },
+                          {
+                            id: 'suspended',
+                            label: `Suspended / Inactive (${allRestaurants.filter((r) => r.accountStatus !== 'active').length})`,
+                          },
+                          {
+                            id: 'expiring',
+                            label: `Expiring / Expired (${
+                              allRestaurants.filter(
+                                (r) =>
+                                  !r.subscription ||
+                                  r.subscription.status === 'expired' ||
+                                  r.subscription.status === 'grace_period' ||
+                                  r.subscription.daysRemaining <= 7,
+                              ).length
+                            })`,
+                          },
+                        ] as const
+                      ).map((flt) => (
+                        <button
+                          key={flt.id}
+                          type="button"
+                          onClick={() => setRestaurantFilter(flt.id)}
+                          className={`h-8 px-3 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                            restaurantFilter === flt.id
+                              ? 'bg-stone-900 text-white border-stone-900'
+                              : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-50'
+                          }`}
+                        >
+                          {flt.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
 
                   {filteredRestaurants.length === 0 ? (
-                    <div className="p-10 text-center space-y-2">
-                      <p className="text-xs text-stone-500">
-                        {search
-                          ? 'No restaurants match your search query.'
+                    <div className="bg-white border border-[#E5E2DC] rounded-xl p-10 text-center space-y-2">
+                      <p className="text-sm font-medium text-stone-700">
+                        {search || restaurantFilter !== 'all'
+                          ? 'No restaurants match the selected filter or search query.'
                           : 'No restaurants registered yet.'}
                       </p>
-                      {search && (
+                      {(search || restaurantFilter !== 'all') && (
                         <button
                           type="button"
-                          onClick={() => setSearch('')}
+                          onClick={() => {
+                            setSearch('');
+                            setRestaurantFilter('all');
+                          }}
                           className="text-xs font-semibold text-[#15803D] hover:underline cursor-pointer"
                         >
-                          Clear search
+                          Reset filters
                         </button>
                       )}
                     </div>
                   ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs">
-                        <thead className="bg-[#F2F0EC] border-b border-[#E5E2DC] text-stone-600">
-                          <tr>
-                            <th className="py-3 px-4 font-medium">Restaurant &amp; Address</th>
-                            <th className="py-3 px-4 font-medium">Owner &amp; Contact</th>
-                            <th className="py-3 px-4 font-medium">Plan &amp; Expiry</th>
-                            <th className="py-3 px-4 font-medium">Tables &amp; NFC</th>
-                            <th className="py-3 px-4 font-medium">Status</th>
-                            <th className="py-3 px-4 font-medium text-right">Controls</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#E5E2DC]/70">
-                          {filteredRestaurants.map((r) => {
-                            const statusBusy = busyActionId === `status:${r.id}`;
-                            const subBusy = Boolean(r.subscription && busyActionId === `sub:${r.subscription.id}`);
-                            return (
-                              <tr key={r.id} className="hover:bg-[#F8F7F5]/70">
-                                <td className="py-3.5 px-4 max-w-[260px]">
+                    <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                      {filteredRestaurants.map((r) => {
+                        const statusBusy = busyActionId === `status:${r.id}`;
+                        const subBusy = Boolean(r.subscription && busyActionId === `sub:${r.subscription.id}`);
+                        return (
+                          <article
+                            key={r.id}
+                            className="bg-white border border-[#E5E2DC] rounded-xl p-5 flex flex-col justify-between gap-4 min-w-0"
+                          >
+                            <div className="space-y-4 min-w-0">
+                              {/* Restaurant Header */}
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0">
                                   <button
                                     type="button"
                                     onClick={() => setInspectRestaurantId(r.id)}
-                                    className="font-semibold text-stone-900 hover:text-[#15803D] text-left cursor-pointer"
+                                    className="text-lg font-display font-bold text-stone-900 hover:text-[#15803D] text-left break-words leading-snug cursor-pointer"
                                   >
                                     {r.name}
                                   </button>
-                                  <p className="text-[11px] text-stone-500">{r.restaurantType}</p>
-                                  {r.address && (
-                                    <p className="text-[11px] text-stone-600 mt-0.5 leading-snug">
-                                      {r.address}
+                                  <p className="text-xs text-stone-500 mt-0.5 break-words">
+                                    {r.restaurantType} · Code:{' '}
+                                    <span className="font-mono font-semibold text-stone-800">{r.slug}</span> · Joined{' '}
+                                    {new Date(r.createdAt).toLocaleDateString()}
+                                  </p>
+                                </div>
+                                <span
+                                  className={`text-xs font-semibold capitalize shrink-0 ${
+                                    r.accountStatus === 'active'
+                                      ? 'text-[#15803D]'
+                                      : r.accountStatus === 'suspended'
+                                        ? 'text-amber-700'
+                                        : 'text-red-700'
+                                  }`}
+                                >
+                                  {r.accountStatus}
+                                </span>
+                              </div>
+
+                              {/* Owner & Location Details */}
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs text-stone-700">
+                                <div className="space-y-1 min-w-0">
+                                  <p className="flex items-center gap-1.5 min-w-0">
+                                    <Users className="w-3.5 h-3.5 text-[#15803D] shrink-0" strokeWidth={1.75} />
+                                    <span className="font-semibold text-stone-900 truncate">{r.ownerName}</span>
+                                  </p>
+                                  <p className="flex items-center gap-1.5 min-w-0">
+                                    <Phone className="w-3.5 h-3.5 text-[#15803D] shrink-0" strokeWidth={1.75} />
+                                    <span className="font-mono text-stone-800 break-all">
+                                      {r.mobile || r.ownerMobile || '—'}
+                                    </span>
+                                  </p>
+                                  <p className="flex items-center gap-1.5 min-w-0">
+                                    <Mail className="w-3.5 h-3.5 text-[#15803D] shrink-0" strokeWidth={1.75} />
+                                    <span
+                                      className="font-mono text-[11px] text-stone-600 truncate"
+                                      title={r.ownerEmail || r.email}
+                                    >
+                                      {r.ownerEmail || r.email}
+                                    </span>
+                                  </p>
+                                </div>
+                                <div className="space-y-1 min-w-0">
+                                  <p className="flex items-start gap-1.5 min-w-0">
+                                    <MapPin className="w-3.5 h-3.5 text-[#15803D] shrink-0 mt-0.5" strokeWidth={1.75} />
+                                    <span className="text-stone-700 leading-relaxed break-words">
+                                      {r.address || 'Address not provided'}
+                                    </span>
+                                  </p>
+                                  {r.gstin && (
+                                    <p className="text-[11px] font-mono text-stone-500 pl-5 break-all">
+                                      GSTIN: {r.gstin}
                                     </p>
                                   )}
-                                </td>
-                                <td className="py-3.5 px-4 text-stone-600">
-                                  <p className="font-medium text-stone-900">{r.ownerName}</p>
-                                  <p className="text-[11px] font-mono text-stone-700">
-                                    {r.mobile || r.ownerMobile || '—'}
-                                  </p>
-                                  <p className="text-[11px] text-stone-500 truncate max-w-[190px]" title={r.email}>
-                                    {r.email}
-                                  </p>
-                                  <p className="text-[10px] text-stone-400">
-                                    Joined {new Date(r.createdAt).toLocaleDateString()}
-                                  </p>
-                                </td>
-                                <td className="py-3.5 px-4">
-                                  {r.subscription ? (
-                                    <>
-                                      <p className="font-medium text-stone-900">
-                                        {r.subscription.plan?.name || 'Custom'} ·{' '}
-                                        <span
-                                          className={
-                                            r.subscription.status === 'expired'
-                                              ? 'text-red-700 font-semibold'
-                                              : 'text-[#15803D] font-semibold'
-                                          }
-                                        >
-                                          {r.subscription.status}
-                                        </span>
-                                      </p>
-                                      <p className="text-[11px] text-stone-500 font-mono tabular-nums">
-                                        Exp: {new Date(r.subscription.endsAt).toLocaleDateString()} (
-                                        {r.subscription.daysRemaining}d)
-                                      </p>
-                                    </>
-                                  ) : (
-                                    <span className="text-stone-400">No subscription</span>
-                                  )}
-                                </td>
-                                <td className="py-3.5 px-4">
+                                </div>
+                              </div>
+
+                              {/* Tables & Subscription Controls Grid */}
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div className="p-3 rounded-lg bg-[#F8F7F5] border border-[#E5E2DC] space-y-2">
+                                  <div className="flex items-center justify-between gap-2 text-xs">
+                                    <span className="font-semibold text-stone-700">Assigned Tables</span>
+                                    <span className="font-mono tabular-nums font-semibold text-[#15803D]">
+                                      {r.activeNfcCount}/{r.tablesCount} QR &amp; NFC
+                                    </span>
+                                  </div>
                                   <div className="flex items-center gap-1.5">
                                     <input
                                       type="number"
@@ -800,64 +1311,46 @@ export function SuperAdminDashboard({ session, onLogout, onNavigate }: SuperAdmi
                                           [r.id]: e.target.value,
                                         }))
                                       }
-                                      className="w-16 h-8 px-2 text-xs font-mono tabular-nums border border-stone-300 rounded-lg focus:border-[#15803D] bg-white text-stone-900"
+                                      className="w-20 h-8 px-2.5 text-xs font-mono tabular-nums border border-stone-300 rounded-lg focus:border-[#15803D] bg-white text-stone-900"
                                     />
                                     <button
                                       type="button"
                                       disabled={updatingTablesId === r.id}
                                       onClick={() => void handleSetRestaurantTables(r.id, r.name)}
-                                      className="h-8 px-2.5 text-[11px] font-semibold bg-stone-900 hover:bg-stone-800 text-white rounded-lg disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                                      className="h-8 px-3 text-[11px] font-semibold bg-stone-900 hover:bg-stone-800 text-white rounded-lg disabled:opacity-50 cursor-pointer whitespace-nowrap"
                                     >
-                                      {updatingTablesId === r.id ? 'Saving...' : 'Set'}
+                                      {updatingTablesId === r.id ? 'Saving...' : 'Update Tables'}
                                     </button>
                                   </div>
-                                  <p className="text-[11px] text-[#15803D] font-mono tabular-nums mt-1">
-                                    {r.activeNfcCount} / {r.tablesCount} NFC active
-                                  </p>
-                                </td>
-                                <td className="py-3.5 px-4 whitespace-nowrap">
-                                  <span
-                                    className={`font-semibold capitalize ${
-                                      r.accountStatus === 'active'
-                                        ? 'text-[#15803D]'
-                                        : r.accountStatus === 'suspended'
-                                          ? 'text-amber-700'
-                                          : 'text-red-700'
-                                    }`}
-                                  >
-                                    {r.accountStatus}
-                                  </span>
-                                </td>
-                                <td className="py-3.5 px-4 text-right">
-                                  <div className="inline-flex flex-wrap justify-end gap-1.5">
-                                    <button
-                                      type="button"
-                                      onClick={() => setInspectRestaurantId(r.id)}
-                                      className="h-8 px-2.5 text-[11px] font-semibold bg-stone-900 text-white rounded-lg hover:bg-stone-800 inline-flex items-center gap-1 cursor-pointer"
-                                    >
-                                      <Eye className="w-3.5 h-3.5" strokeWidth={1.75} /> Table URLs &amp; NFC
-                                    </button>
-                                    {r.accountStatus !== 'active' ? (
-                                      <button
-                                        type="button"
-                                        disabled={statusBusy}
-                                        onClick={() => void handleRestaurantStatus(r.id, 'active')}
-                                        className="h-8 px-2.5 text-[11px] font-semibold bg-[#15803D] text-white rounded-lg hover:bg-[#166534] disabled:opacity-50 cursor-pointer"
+                                </div>
+
+                                <div className="p-3 rounded-lg bg-[#F8F7F5] border border-[#E5E2DC] space-y-2">
+                                  <div className="flex items-center justify-between gap-2 text-xs">
+                                    <span className="font-semibold text-stone-700">Subscription</span>
+                                    {r.subscription ? (
+                                      <span
+                                        className={`font-semibold capitalize ${
+                                          r.subscription.status === 'expired'
+                                            ? 'text-red-700'
+                                            : 'text-[#15803D]'
+                                        }`}
                                       >
-                                        {statusBusy ? 'Saving...' : 'Activate'}
-                                      </button>
+                                        {r.subscription.status}
+                                      </span>
                                     ) : (
-                                      <button
-                                        type="button"
-                                        disabled={statusBusy}
-                                        onClick={() => setConfirmAction({ type: 'suspend', restaurant: r })}
-                                        className="h-8 px-2.5 text-[11px] font-medium border border-amber-300 text-amber-800 rounded-lg hover:bg-amber-50 disabled:opacity-50 cursor-pointer"
-                                      >
-                                        Suspend
-                                      </button>
+                                      <span className="text-stone-400">None</span>
                                     )}
-                                    {r.subscription && (
-                                      <>
+                                  </div>
+                                  {r.subscription ? (
+                                    <div className="space-y-1.5">
+                                      <p className="text-[11px] text-stone-600 font-mono tabular-nums">
+                                        <span className="font-sans font-medium text-stone-900">
+                                          {r.subscription.plan?.name || 'Custom'}
+                                        </span>{' '}
+                                        · Exp {new Date(r.subscription.endsAt).toLocaleDateString()} (
+                                        {r.subscription.daysRemaining}d)
+                                      </p>
+                                      <div className="flex items-center gap-1.5">
                                         <button
                                           type="button"
                                           disabled={subBusy}
@@ -867,27 +1360,305 @@ export function SuperAdminDashboard({ session, onLogout, onNavigate }: SuperAdmi
                                               status: 'active',
                                             })
                                           }
-                                          className="h-8 px-2.5 text-[11px] font-medium border border-stone-300 text-stone-700 rounded-lg hover:bg-stone-100 disabled:opacity-50 cursor-pointer"
+                                          className="h-7 px-2.5 text-[11px] font-medium bg-white border border-stone-300 text-stone-800 rounded-lg hover:bg-stone-50 disabled:opacity-50 cursor-pointer"
                                         >
-                                          +30d
+                                          +30 Days
                                         </button>
                                         <button
                                           type="button"
                                           disabled={subBusy}
                                           onClick={() => setConfirmAction({ type: 'expire', restaurant: r })}
-                                          className="h-8 px-2.5 text-[11px] font-medium border border-red-200 text-red-700 rounded-lg hover:bg-red-50 disabled:opacity-50 cursor-pointer"
+                                          className="h-7 px-2.5 text-[11px] font-medium bg-white border border-red-200 text-red-700 rounded-lg hover:bg-red-50 disabled:opacity-50 cursor-pointer"
                                         >
                                           Expire
                                         </button>
-                                      </>
-                                    )}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <p className="text-[11px] text-stone-400">No active subscription plan.</p>
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* Admin Feature Toggles: Restaurant Table/URL Control & Subscription Check */}
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                {(() => {
+                                  const tableCtrlOn = Boolean(r.allowRestaurantTableControl);
+                                  const subReqOn = r.subscriptionRequired !== false;
+                                  const tableCtrlBusy = busyActionId === `ctrl-table:${r.id}`;
+                                  const subCtrlBusy = busyActionId === `ctrl-sub:${r.id}`;
+                                  return (
+                                    <>
+                                      <div className="px-3 py-2.5 rounded-lg bg-[#F8F7F5] border border-[#E5E2DC] flex items-center justify-between gap-2">
+                                        <div className="min-w-0">
+                                          <p className="text-[11px] font-semibold text-stone-900 truncate">
+                                            Table &amp; URL Control
+                                          </p>
+                                          <p className="text-[10px] text-stone-500 truncate">
+                                            {tableCtrlOn ? 'Restaurant can add/remove' : 'Admin only'}
+                                          </p>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          disabled={tableCtrlBusy}
+                                          onClick={() =>
+                                            void handleToggleRestaurantControl(r, {
+                                              allowRestaurantTableControl: !tableCtrlOn,
+                                            })
+                                          }
+                                          className={`h-7 px-2.5 text-[11px] font-bold rounded-md border shrink-0 disabled:opacity-50 cursor-pointer transition-colors ${
+                                            tableCtrlOn
+                                              ? 'bg-[#15803D] border-[#15803D] text-white hover:bg-[#166534]'
+                                              : 'bg-white border-stone-300 text-stone-700 hover:bg-stone-100'
+                                          }`}
+                                        >
+                                          {tableCtrlBusy ? '...' : tableCtrlOn ? 'ON' : 'OFF'}
+                                        </button>
+                                      </div>
+
+                                      <div className="px-3 py-2.5 rounded-lg bg-[#F8F7F5] border border-[#E5E2DC] flex items-center justify-between gap-2">
+                                        <div className="min-w-0">
+                                          <p className="text-[11px] font-semibold text-stone-900 truncate">
+                                            Subscription Check
+                                          </p>
+                                          <p className="text-[10px] text-stone-500 truncate">
+                                            {subReqOn ? 'Plan expiry enforced' : 'Bypassed (Free Access)'}
+                                          </p>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          disabled={subCtrlBusy}
+                                          onClick={() =>
+                                            void handleToggleRestaurantControl(r, {
+                                              subscriptionRequired: !subReqOn,
+                                            })
+                                          }
+                                          className={`h-7 px-2.5 text-[11px] font-bold rounded-md border shrink-0 disabled:opacity-50 cursor-pointer transition-colors ${
+                                            subReqOn
+                                              ? 'bg-stone-900 border-stone-900 text-white hover:bg-stone-800'
+                                              : 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                                          }`}
+                                        >
+                                          {subCtrlBusy ? '...' : subReqOn ? 'ON' : 'OFF'}
+                                        </button>
+                                      </div>
+                                    </>
+                                  );
+                                })()}
+                              </div>
+                            </div>
+
+                            {/* Primary Footer Actions */}
+                            <div className="pt-3 border-t border-[#E5E2DC] flex flex-wrap items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setInspectRestaurantId(r.id)}
+                                className="h-9 px-4 text-xs font-semibold bg-[#15803D] text-white rounded-lg hover:bg-[#166534] inline-flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <QrCode className="w-3.5 h-3.5" strokeWidth={1.75} />
+                                QR Codes, Table URLs &amp; Info
+                              </button>
+
+                              {r.accountStatus !== 'active' ? (
+                                <button
+                                  type="button"
+                                  disabled={statusBusy}
+                                  onClick={() => void handleRestaurantStatus(r.id, 'active')}
+                                  className="h-9 px-3.5 text-xs font-semibold bg-stone-900 text-white rounded-lg hover:bg-stone-800 disabled:opacity-50 cursor-pointer"
+                                >
+                                  {statusBusy ? 'Saving...' : 'Activate Account'}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={statusBusy}
+                                  onClick={() => setConfirmAction({ type: 'suspend', restaurant: r })}
+                                  className="h-9 px-3.5 text-xs font-medium border border-amber-300 text-amber-800 bg-white rounded-lg hover:bg-amber-50 disabled:opacity-50 cursor-pointer"
+                                >
+                                  Suspend Account
+                                </button>
+                              )}
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {tab === 'users' && (
+                <div className="space-y-4 min-w-0 max-w-full">
+                  <div className="bg-white border border-[#E5E2DC] rounded-xl p-4 sm:p-5 space-y-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <h2 className="text-base sm:text-lg font-display font-bold text-stone-900">
+                          All Registered Users ({filteredUsers.length} of {allUsers.length})
+                        </h2>
+                        <p className="text-xs text-stone-500 mt-0.5">
+                          Complete list of every Super Admin, Restaurant Owner, and Staff account across Resturant - Hub.
+                        </p>
+                      </div>
+                      <input
+                        type="search"
+                        aria-label="Search users"
+                        value={userSearch}
+                        onChange={(e) => setUserSearch(e.target.value)}
+                        placeholder="Search name, email, phone, role, restaurant..."
+                        className="h-10 px-3 text-xs border border-stone-300 rounded-lg w-full sm:w-80 bg-white text-stone-900 focus:border-[#15803D]"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#E5E2DC]/70">
+                      {(
+                        [
+                          { id: 'all', label: `All Users (${allUsers.length})` },
+                          {
+                            id: 'owner',
+                            label: `Owners (${allUsers.filter((u) => u.globalRole === 'owner').length})`,
+                          },
+                          {
+                            id: 'staff',
+                            label: `Staff (${allUsers.filter((u) => u.globalRole === 'staff').length})`,
+                          },
+                          {
+                            id: 'super_admin',
+                            label: `Admins (${allUsers.filter((u) => u.globalRole === 'super_admin').length})`,
+                          },
+                        ] as const
+                      ).map((flt) => (
+                        <button
+                          key={flt.id}
+                          type="button"
+                          onClick={() => setUserRoleFilter(flt.id)}
+                          className={`h-8 px-3 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                            userRoleFilter === flt.id
+                              ? 'bg-stone-900 text-white border-stone-900'
+                              : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-50'
+                          }`}
+                        >
+                          {flt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {filteredUsers.length === 0 ? (
+                    <div className="bg-white border border-[#E5E2DC] rounded-xl p-10 text-center space-y-2">
+                      <p className="text-sm font-medium text-stone-700">
+                        {userSearch || userRoleFilter !== 'all'
+                          ? 'No users match the selected filter or search query.'
+                          : 'No users registered yet.'}
+                      </p>
+                      {(userSearch || userRoleFilter !== 'all') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUserSearch('');
+                            setUserRoleFilter('all');
+                          }}
+                          className="text-xs font-semibold text-[#15803D] hover:underline cursor-pointer"
+                        >
+                          Reset filters
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                      {filteredUsers.map((u) => {
+                        const userBusy = busyActionId === `user:${u.id}`;
+                        return (
+                          <article
+                            key={u.id}
+                            className="bg-white border border-[#E5E2DC] rounded-xl p-4 sm:p-5 flex flex-col justify-between gap-4 min-w-0"
+                          >
+                            <div className="space-y-3 min-w-0">
+                              <div className="flex items-start justify-between gap-2.5">
+                                <div className="min-w-0">
+                                  <h3 className="text-base font-display font-bold text-stone-900 break-words leading-snug">
+                                    {u.fullName}
+                                  </h3>
+                                  <p className="text-xs font-semibold text-[#15803D] mt-0.5">
+                                    {u.roleLabel}
+                                  </p>
+                                </div>
+                                <span
+                                  className={`text-xs font-semibold shrink-0 ${
+                                    u.isActive ? 'text-[#15803D]' : 'text-red-700'
+                                  }`}
+                                >
+                                  {u.isActive ? 'Active' : 'Disabled'}
+                                </span>
+                              </div>
+
+                              <div className="space-y-1.5 text-xs text-stone-700">
+                                <p className="flex items-center gap-1.5 min-w-0">
+                                  <Mail className="w-3.5 h-3.5 text-stone-400 shrink-0" strokeWidth={1.75} />
+                                  <span className="font-mono text-[11px] text-stone-800 truncate" title={u.email}>
+                                    {u.email}
+                                  </span>
+                                </p>
+                                <p className="flex items-center gap-1.5 min-w-0">
+                                  <Phone className="w-3.5 h-3.5 text-stone-400 shrink-0" strokeWidth={1.75} />
+                                  <span className="font-mono text-stone-700 break-all">
+                                    {u.mobile || '—'}
+                                  </span>
+                                </p>
+                              </div>
+
+                              <div className="p-3 rounded-lg bg-[#F8F7F5] border border-[#E5E2DC] space-y-1.5 text-xs">
+                                <p className="text-[11px] font-semibold text-stone-600">
+                                  Linked Restaurant{u.restaurants.length === 1 ? '' : 's'}
+                                </p>
+                                {u.restaurants.length === 0 ? (
+                                  <p className="text-[11px] text-stone-500">
+                                    {u.globalRole === 'super_admin'
+                                      ? 'Platform-wide Super Admin access'
+                                      : 'No restaurant linked'}
+                                  </p>
+                                ) : (
+                                  <div className="space-y-1">
+                                    {u.restaurants.map((rest) => (
+                                      <button
+                                        key={`${u.id}-${rest.id}`}
+                                        type="button"
+                                        onClick={() => setInspectRestaurantId(rest.id)}
+                                        className="w-full text-left flex items-center justify-between gap-2 text-xs text-stone-900 hover:text-[#15803D] cursor-pointer"
+                                      >
+                                        <span className="font-medium truncate">{rest.name}</span>
+                                        <span className="font-mono text-[10px] text-stone-500 shrink-0">
+                                          {rest.roleLabel}
+                                        </span>
+                                      </button>
+                                    ))}
                                   </div>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="pt-3 border-t border-[#E5E2DC] flex items-center justify-between gap-2 text-[11px] text-stone-500">
+                              <div className="font-mono tabular-nums min-w-0 truncate">
+                                Joined {new Date(u.createdAt).toLocaleDateString()} ·{' '}
+                                {u.hasPassword ? 'Password' : 'Google'}
+                              </div>
+                              {u.globalRole !== 'super_admin' && (
+                                <button
+                                  type="button"
+                                  disabled={userBusy}
+                                  onClick={() => void handleToggleUserStatus(u, !u.isActive)}
+                                  className={`h-8 px-3 text-[11px] font-semibold rounded-lg border shrink-0 disabled:opacity-50 cursor-pointer ${
+                                    u.isActive
+                                      ? 'border-red-200 text-red-700 bg-white hover:bg-red-50'
+                                      : 'border-[#15803D] text-white bg-[#15803D] hover:bg-[#166534]'
+                                  }`}
+                                >
+                                  {userBusy ? 'Saving...' : u.isActive ? 'Disable' : 'Activate'}
+                                </button>
+                              )}
+                            </div>
+                          </article>
+                        );
+                      })}
                     </div>
                   )}
                 </div>

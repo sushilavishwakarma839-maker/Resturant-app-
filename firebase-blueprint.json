@@ -265,6 +265,185 @@
         "updatedAt"
       ]
     },
+    "RestaurantPrivateDetails": {
+      "title": "RestaurantPrivateDetails",
+      "description": "Owner-only and Super-Admin-only restaurant contact, address, and operational settings document.",
+      "type": "object",
+      "properties": {
+        "restaurantId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "ownerEmail": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "mobile": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 30
+        },
+        "address": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 240
+        },
+        "gstin": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 30
+        },
+        "openingHours": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["restaurantId", "ownerUid", "ownerName", "ownerEmail", "updatedAt"]
+    },
+    "RestaurantTableDoc": {
+      "title": "RestaurantTableDoc",
+      "description": "Cloud-persisted restaurant table definition for automatic workspace recovery.",
+      "type": "object",
+      "properties": {
+        "tableId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "restaurantId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "tableNumber": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "capacity": {
+          "type": "number"
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["tableId", "restaurantId", "ownerUid", "tableNumber", "label", "capacity", "isActive", "createdAt", "updatedAt"]
+    },
+    "RestaurantMenuItemDoc": {
+      "title": "RestaurantMenuItemDoc",
+      "description": "Cloud-persisted restaurant menu item for automatic workspace recovery.",
+      "type": "object",
+      "properties": {
+        "itemId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "restaurantId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "categoryName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "price": {
+          "type": "number"
+        },
+        "halfPrice": {
+          "type": "number"
+        },
+        "dietaryType": {
+          "type": "string",
+          "enum": ["veg", "non_veg", "vegan", "egg"]
+        },
+        "isAvailable": {
+          "type": "boolean"
+        },
+        "prepTimeMins": {
+          "type": "number"
+        },
+        "imageUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["itemId", "restaurantId", "ownerUid", "categoryName", "name", "price", "dietaryType", "isAvailable", "prepTimeMins", "createdAt", "updatedAt"]
+    },
     "ConnectionTestDoc": {
       "title": "ConnectionTestDoc",
       "description": "Read-only connection verification sentinel document.",
@@ -295,6 +474,18 @@
     "/restaurants/{restaurantId}": {
       "schema": { "$ref": "#/entities/RestaurantWorkspace" },
       "description": "Cloud-synced restaurant workspace metadata owned by a verified Firebase user."
+    },
+    "/restaurants/{restaurantId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/RestaurantPrivateDetails" },
+      "description": "Owner-only and Super-Admin-only restaurant PII and contact details."
+    },
+    "/restaurants/{restaurantId}/tables/{tableId}": {
+      "schema": { "$ref": "#/entities/RestaurantTableDoc" },
+      "description": "Cloud-synced table list for a restaurant workspace."
+    },
+    "/restaurants/{restaurantId}/menuItems/{itemId}": {
+      "schema": { "$ref": "#/entities/RestaurantMenuItemDoc" },
+      "description": "Cloud-synced menu catalog items for a restaurant workspace."
     },
     "/restaurants/{restaurantId}/members/{memberId}": {
       "schema": { "$ref": "#/entities/RestaurantMember" },
